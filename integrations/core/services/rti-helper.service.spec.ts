@@ -1,10 +1,12 @@
-// cspell:ignore cheq rayid
+// cspell:ignore cheq rayid propfind
 import { describe, test, expect } from 'vitest';
 import { RTIHelperService } from './rti-helper.service';
 import { RTIStatelessUtils } from './rti-stateless-utils';
 import { Mode } from '../models/mode.model';
 import { Action } from '../models/action.model';
 import { ActionStrategy } from '../models/action-strategy.model';
+import { RequestStrategy } from '../models/action-on-suspicious.model';
+import { CONSOLE_LINE } from '../testing/interstitial.fixture';
 
 describe('RTIHelperService', () => {
   // #region shouldIgnore Method Tests
@@ -244,6 +246,45 @@ describe('RTIHelperService', () => {
   });
   // #endregion getAction Method Tests
 
+  // #region getEnforcedAction Method Tests
+  describe('getEnforcedAction', () => {
+    const resp = (code: number, verdict: string, reasons: string[] = []) => ({
+      classification: { code },
+      decision: { verdict },
+      cheqDetection: { reasons },
+    } as any);
+
+    // Every row of the getAction tables above, with the Action that getAction gives for it in BLOCKING mode.
+    test.each([
+      ['benign verdict with no matching codes', { code: 1, verdict: 'benign', reasons: [] }, {}, Action.ALLOW],
+      ['all TTCodes and reasons configured but none match', { code: 1, verdict: 'benign', reasons: ['other-reason'] }, {
+        blockTTCodes: [100], blockReasons: ['block-reason'],
+        challengeTTCodes: [200], challengeReasons: ['challenge-reason'],
+        redirectTTCodes: [300], redirectReasons: ['redirect-reason'],
+      }, Action.ALLOW],
+      ['malicious verdict',        { code: 1,   verdict: 'malicious',  reasons: [] },     {},                            Action.BLOCK],
+      ['matching blockTTCode',     { code: 100, verdict: 'benign',     reasons: [] },     { blockTTCodes: [100] },       Action.BLOCK],
+      ['matching blockReason',     { code: 1,   verdict: 'benign',     reasons: ['rx'] }, { blockReasons: ['rx'] },      Action.BLOCK],
+      ['suspicious verdict',       { code: 1,   verdict: 'suspicious', reasons: [] },     {},                            Action.CHALLENGE],
+      ['matching challengeTTCode', { code: 200, verdict: 'benign',     reasons: [] },     { challengeTTCodes: [200] },   Action.CHALLENGE],
+      ['matching challengeReason', { code: 1,   verdict: 'benign',     reasons: ['ry'] }, { challengeReasons: ['ry'] },  Action.CHALLENGE],
+      ['matching redirectTTCode',  { code: 300, verdict: 'benign',     reasons: [] },     { redirectTTCodes: [300] },    Action.REDIRECT],
+      ['matching redirectReason',  { code: 1,   verdict: 'benign',     reasons: ['rz'] }, { redirectReasons: ['rz'] },   Action.REDIRECT],
+    ])('in MONITORING mode gives what getAction gives in BLOCKING mode: %s', (_label, { code, verdict, reasons }, extra, expected) => {
+      // Arrange
+      const monitoring = new RTIHelperService({ mode: Mode.MONITORING, ...extra } as any);
+      const blocking = new RTIHelperService({ mode: Mode.BLOCKING, ...extra } as any);
+
+      // Act
+      const enforced = monitoring.getEnforcedAction(resp(code, verdict, reasons));
+
+      // Assert
+      expect(enforced).toBe(expected);
+      expect(enforced).toBe(blocking.getAction(resp(code, verdict, reasons)));
+    });
+  });
+  // #endregion getEnforcedAction Method Tests
+
   // #region getActionStrategy Method Tests
   describe('getActionStrategy', () => {
     test('returns configured blockingStrategy', () => {
@@ -309,6 +350,33 @@ describe('RTIHelperService', () => {
       // Act & Assert
       expect(svc.getActionStrategy(Action.BLOCK)).toBe(ActionStrategy.CAPTCHA);
     });
+
+    test.each([
+      ['challengingStrategy INTERSTITIAL: a CHALLENGE gets CAPTCHA', { challengingStrategy: ActionStrategy.INTERSTITIAL }, Action.CHALLENGE, ActionStrategy.CAPTCHA],
+      ['blockingStrategy INTERSTITIAL: a BLOCK gets ACCESS_DENIED', { blockingStrategy: ActionStrategy.INTERSTITIAL }, Action.BLOCK, ActionStrategy.ACCESS_DENIED],
+    ])('a configured INTERSTITIAL counts as not set, so the default applies: %s', (_, settings, action, expected) => {
+      // Arrange: Akamai looks both settings up by name in ActionStrategy, so the name INTERSTITIAL can arrive here
+      const svc = new RTIHelperService(settings as any);
+
+      // Act & Assert
+      expect(svc.getActionStrategy(action)).toBe(expected);
+    });
+
+    test.each([
+      ['BLOCK, nothing set: ACCESS_DENIED', {}, Action.BLOCK, ActionStrategy.ACCESS_DENIED],
+      ['CHALLENGE, nothing set: CAPTCHA', {}, Action.CHALLENGE, ActionStrategy.CAPTCHA],
+      ['REDIRECT: REDIRECT', {}, Action.REDIRECT, ActionStrategy.REDIRECT],
+      ['ALLOW: null', {}, Action.ALLOW, null],
+      ['BLOCK with blockingStrategy NOT_FOUND: NOT_FOUND', { blockingStrategy: ActionStrategy.NOT_FOUND }, Action.BLOCK, ActionStrategy.NOT_FOUND],
+      ['BLOCK with blockingStrategy CAPTCHA: CAPTCHA', { blockingStrategy: ActionStrategy.CAPTCHA }, Action.BLOCK, ActionStrategy.CAPTCHA],
+      ['CHALLENGE with challengingStrategy ACCESS_DENIED: ACCESS_DENIED', { challengingStrategy: ActionStrategy.ACCESS_DENIED }, Action.CHALLENGE, ActionStrategy.ACCESS_DENIED],
+    ])('an interstitial block that is on changes no answer: %s', (_, settings, action, expected) => {
+      // Arrange
+      const svc = new RTIHelperService({ ...settings, interstitial: { enabled: true, tag: CONSOLE_LINE } } as any);
+
+      // Act & Assert
+      expect(svc.getActionStrategy(action)).toBe(expected);
+    });
   });
   // #endregion getActionStrategy Method Tests
 
@@ -359,6 +427,271 @@ describe('RTIHelperService', () => {
       expect(s.getStrategyForRequest(Action.CHALLENGE, 'POST', '/login').strategy).toBe(ActionStrategy.ACCESS_DENIED);
       expect(s.getStrategyForRequest(Action.CHALLENGE, 'POST', '/search').strategy).toBeNull();
     });
+
+    // With the page-load fact (the fourth argument), RTI's CHALLENGE with the CAPTCHA strategy asks three questions:
+    // 1. a rule covers the request: it decides; 2. a page load: the page; 3. else the method's default, else ALLOW.
+    const PAGE = { strategy: ActionStrategy.CAPTCHA };
+    const FORWARD = { strategy: null, actionOnSuspicious: Action.ALLOW };
+    const CHALLENGED = { strategy: ActionStrategy.CAPTCHA, actionOnSuspicious: Action.CHALLENGE };
+    const TWO_RULES = {
+      rules: [
+        { path: '^/login$', methods: ['POST'], action: Action.CHALLENGE },
+        { path: '^/api/', methods: ['GET'], action: Action.ALLOW },
+      ],
+    };
+
+    test.each([
+      ['GET /sofas, a page load: the page (question 2)', 'GET', '/sofas', true, PAGE],
+      ['GET /api/cart, not a page load: forwarded, the GET rule says ALLOW (question 1)', 'GET', '/api/cart', false, FORWARD],
+      ['GET /search/suggest, not a page load: forwarded, no rule and no default (question 3)', 'GET', '/search/suggest', false, FORWARD],
+      ['GET /api/cart, a page load: forwarded, the rule decides before the page-load fact (question 1)', 'GET', '/api/cart', true, FORWARD],
+      ['HEAD /sofas, not a page load: forwarded, no default (question 3)', 'HEAD', '/sofas', false, FORWARD],
+      ['POST /login: the CAPTCHA, the POST rule says CHALLENGE (question 1)', 'POST', '/login', false, CHALLENGED],
+      ['POST /api/order: forwarded, the GET rule does not cover POST (question 3)', 'POST', '/api/order', false, FORWARD],
+      ['GET /login, not a page load: forwarded, the POST rule does not cover GET (question 3)', 'GET', '/login', false, FORWARD],
+    ])('two rules, no defaults: %s', (_, method, path, isPageLoad, expected) => {
+      // Arrange
+      const s = svc({ actionOnSuspicious: TWO_RULES });
+
+      // Act & Assert
+      expect(s.getStrategyForRequest(Action.CHALLENGE, method, path, isPageLoad)).toEqual(expected);
+    });
+
+    test.each([
+      ['get /api/cart, not a page load: forwarded, the GET rule says ALLOW (question 1)', 'get', '/api/cart', false, FORWARD],
+      ['get /api/cart, a page load: forwarded, the rule decides before the page-load fact (question 1)', 'get', '/api/cart', true, FORWARD],
+      ['post /login without the page-load fact: the CAPTCHA, the POST rule says CHALLENGE', 'post', '/login', undefined, CHALLENGED],
+    ])('two rules, a method in lower case: %s', (_, method, path, isPageLoad, expected) => {
+      // Arrange
+      const s = svc({ actionOnSuspicious: TWO_RULES });
+
+      // Act & Assert
+      expect(s.getStrategyForRequest(Action.CHALLENGE, method, path, isPageLoad)).toEqual(expected);
+    });
+
+    test.each([
+      ['GET /search/suggest', 'GET', '/search/suggest'],
+      ['HEAD /sofas', 'HEAD', '/sofas'],
+      ['GET /login', 'GET', '/login'],
+    ])('two rules and methods { GET: CHALLENGE, HEAD: CHALLENGE }: %s, not a page load, gets the CAPTCHA, as before', (_, method, path) => {
+      // Arrange
+      const s = svc({ actionOnSuspicious: { ...TWO_RULES, methods: { GET: Action.CHALLENGE, HEAD: Action.CHALLENGE } } });
+
+      // Act & Assert
+      expect(s.getStrategyForRequest(Action.CHALLENGE, method, path, false)).toEqual(CHALLENGED);
+    });
+
+    test('the page-load fact comes before the default: with methods { GET: BLOCK } a page load gets the page, another GET is blocked', () => {
+      // Arrange
+      const s = svc({ actionOnSuspicious: { methods: { GET: Action.BLOCK } } });
+
+      // Act & Assert
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'GET', '/sofas', true)).toEqual(PAGE);
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'GET', '/sofas', false)).toEqual({ strategy: ActionStrategy.ACCESS_DENIED, actionOnSuspicious: Action.BLOCK });
+    });
+
+    test('a rule without methods does not cover GET or HEAD: a page load gets the page, another GET or HEAD follows its default', () => {
+      // Arrange: the rule covers the five methods with a body
+      const s = svc({ actionOnSuspicious: { methods: { GET: Action.REDIRECT }, rules: [{ path: '^/api/', action: Action.BLOCK }] } });
+
+      // Act & Assert
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'GET', '/api/cart', true)).toEqual(PAGE);
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'GET', '/api/cart', false)).toEqual({ strategy: ActionStrategy.REDIRECT, actionOnSuspicious: Action.REDIRECT });
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'HEAD', '/api/cart', false)).toEqual(FORWARD);
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'POST', '/api/cart', false)).toEqual({ strategy: ActionStrategy.ACCESS_DENIED, actionOnSuspicious: Action.BLOCK });
+    });
+
+    test.each([
+      ['BLOCK', Action.BLOCK, ActionStrategy.NOT_FOUND],
+      ['REDIRECT', Action.REDIRECT, ActionStrategy.REDIRECT],
+    ])('%s from a GET rule or a GET default gets the strategy of getActionStrategy, with actionOnSuspicious set', (_, action, strategy) => {
+      // Arrange
+      const byRule = svc({ blockingStrategy: ActionStrategy.NOT_FOUND, actionOnSuspicious: { rules: [{ path: '^/api/', methods: ['GET'], action }] } });
+      const byDefault = svc({ blockingStrategy: ActionStrategy.NOT_FOUND, actionOnSuspicious: { methods: { GET: action } } });
+      expect(byRule.getActionStrategy(action)).toBe(strategy);
+
+      // Act & Assert
+      expect(byRule.getStrategyForRequest(Action.CHALLENGE, 'GET', '/api/cart', true)).toEqual({ strategy, actionOnSuspicious: action });
+      expect(byRule.getStrategyForRequest(Action.CHALLENGE, 'GET', '/api/cart', false)).toEqual({ strategy, actionOnSuspicious: action });
+      expect(byDefault.getStrategyForRequest(Action.CHALLENGE, 'GET', '/api/cart', false)).toEqual({ strategy, actionOnSuspicious: action });
+    });
+
+    test('a GET rule whose action is not an Action still decides for a page load: it counts as ALLOW, so the GET is forwarded', () => {
+      // Arrange: the string 'BLOCK', not the enum
+      const s = svc({ actionOnSuspicious: { rules: [{ path: '.*', methods: ['GET'], action: 'BLOCK' }] } });
+
+      // Act & Assert
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'GET', '/sofas', true)).toEqual(FORWARD);
+    });
+
+    test('a block verdict shown as a CAPTCHA asks no question: a GET gets the page whatever GET settings say, a POST follows actionOnSuspicious', () => {
+      // Arrange: blockingStrategy CAPTCHA, and GET settings that would forward a GET that is not a page load
+      const withDefault = svc({ blockingStrategy: ActionStrategy.CAPTCHA, actionOnSuspicious: { methods: { GET: Action.ALLOW, POST: Action.REDIRECT } } });
+      const withRule = svc({ blockingStrategy: ActionStrategy.CAPTCHA, actionOnSuspicious: { rules: [{ path: '^/api/', methods: ['GET'], action: Action.ALLOW }] } });
+
+      // Act & Assert
+      expect(withDefault.getStrategyForRequest(Action.BLOCK, 'GET', '/api/cart', false)).toEqual(PAGE);
+      expect(withRule.getStrategyForRequest(Action.BLOCK, 'GET', '/api/cart', false)).toEqual(PAGE);
+      expect(withDefault.getStrategyForRequest(Action.BLOCK, 'POST', '/api/cart', false)).toEqual({ strategy: ActionStrategy.REDIRECT, actionOnSuspicious: Action.REDIRECT });
+    });
+
+    test('without the page-load fact a GET and a HEAD get the page, as before, whatever the GET and HEAD settings say', () => {
+      // Arrange: GET and HEAD settings that would forward them
+      const s = svc({ actionOnSuspicious: {
+        methods: { GET: Action.ALLOW, HEAD: Action.ALLOW },
+        rules: [{ path: '^/api/', methods: ['GET', 'HEAD'], action: Action.ALLOW }],
+      } });
+
+      // Act & Assert
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'GET', '/api/cart')).toEqual(PAGE);
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'HEAD', '/api/cart')).toEqual(PAGE);
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'GET', '/sofas', undefined)).toEqual(PAGE);
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'HEAD', '/sofas', undefined)).toEqual(PAGE);
+    });
+
+    test('a strategy other than CAPTCHA is kept whatever the page-load fact', () => {
+      // Arrange
+      const s = svc({ challengingStrategy: ActionStrategy.ACCESS_DENIED, actionOnSuspicious: { methods: { GET: Action.ALLOW } } });
+
+      // Act & Assert
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'GET', '/x', false)).toEqual({ strategy: ActionStrategy.ACCESS_DENIED });
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'GET', '/x', true)).toEqual({ strategy: ActionStrategy.ACCESS_DENIED });
+      expect(s.getStrategyForRequest(Action.ALLOW, 'GET', '/x', true)).toEqual({ strategy: null });
+    });
+
+    test.each(['PROPFIND', 'CONNECT', 'TRACE'])('%s, not one of the seven methods and not a page load, is forwarded: ALLOW, also when a rule or a default names it', (method) => {
+      // Arrange: a rule and a default that name the method, forced past the type
+      const s = svc({ actionOnSuspicious: { methods: { [method]: Action.BLOCK }, rules: [{ path: '.*', methods: [method], action: Action.BLOCK }] } });
+
+      // Act & Assert
+      expect(s.getStrategyForRequest(Action.CHALLENGE, method, '/x', false)).toEqual(FORWARD);
+    });
+
+    test('a method outside the seven, in any case, is forwarded also with isPageLoad true: the method decides first', () => {
+      // Arrange: isPageLoad is true only for a GET, so this caller passes a wrong fact
+      const s = svc();
+
+      // Act & Assert
+      for (const method of ['PROPFIND', 'propfind', 'Trace']) {
+        expect(s.getStrategyForRequest(Action.CHALLENGE, method, '/x', true)).toEqual(FORWARD);
+      }
+    });
+
+    test.each([
+      ['a POST with methods { POST: ALLOW } is forwarded', 'POST', { methods: { POST: Action.ALLOW } }, FORWARD],
+      ['a HEAD with no default is forwarded', 'HEAD', {}, FORWARD],
+      ['a HEAD with methods { HEAD: CHALLENGE } gets the CAPTCHA', 'HEAD', { methods: { HEAD: Action.CHALLENGE } }, CHALLENGED],
+    ])('question 2 is asked only for a GET: with isPageLoad true, %s', (_, method, settings, expected) => {
+      // Arrange: isPageLoad is true only for a GET, so this caller passes a wrong fact
+      const s = svc({ actionOnSuspicious: settings });
+
+      // Act & Assert
+      expect(s.getStrategyForRequest(Action.CHALLENGE, method, '/x', true)).toEqual(expected);
+    });
+
+    test.each(['GET', 'get', 'Get'])('%s with isPageLoad true gets the page: a GET in any case is a GET', (method) => {
+      // Act & Assert
+      expect(svc().getStrategyForRequest(Action.CHALLENGE, method, '/sofas', true)).toEqual(PAGE);
+    });
+
+    test('null as the page-load fact counts as not passed: a GET gets the page as before, whatever its default says', () => {
+      // Arrange: a caller in plain JS can pass null; forced past the type
+      const s = svc({ actionOnSuspicious: { methods: { GET: Action.BLOCK } } });
+
+      // Act & Assert
+      expect(s.getStrategyForRequest(Action.CHALLENGE, 'GET', '/sofas', null as any)).toEqual(PAGE);
+    });
+
+    // The interstitial is in play only for a GET page load: RTI says CHALLENGE, the fifth argument is exactly true, the
+    // method is GET (any case) and the page-load fact is exactly true. Then a challenge has the CAPTCHA strategy whatever
+    // challengingStrategy says, a page load that no rule covers gets the interstitial (question 2), and Action.CHALLENGE
+    // from a rule is the interstitial. Any other request gets the answer it gets without the fifth argument,
+    // challengingStrategy included.
+    const INTERSTITIAL = { strategy: ActionStrategy.INTERSTITIAL };
+    const CHALLENGE_DENIED = { challengingStrategy: ActionStrategy.ACCESS_DENIED };
+    const BLOCK_AS_CAPTCHA = { blockingStrategy: ActionStrategy.CAPTCHA };
+    type InterstitialRow = [name: string, config: any, action: Action, method: string, path: string,
+      isPageLoad: boolean | null | undefined, interstitialOn: boolean | undefined, expected: RequestStrategy];
+
+    const INTERSTITIAL_ROWS: InterstitialRow[] = [
+      ['GET /sofas, a page load, no rule: the interstitial (question 2)',
+        {}, Action.CHALLENGE, 'GET', '/sofas', true, true, INTERSTITIAL],
+      ['GET /sofas, not a page load, no rule and no default: forwarded (question 3)',
+        {}, Action.CHALLENGE, 'GET', '/sofas', false, true, FORWARD],
+      ['GET /search, not a page load (an API call), methods { GET: CHALLENGE }: the CAPTCHA, as before',
+        { actionOnSuspicious: { methods: { GET: Action.CHALLENGE } } }, Action.CHALLENGE, 'GET', '/search', false, true, CHALLENGED],
+      ['POST /login (a login form), methods { POST: CHALLENGE }: the CAPTCHA, as before',
+        { actionOnSuspicious: { methods: { POST: Action.CHALLENGE } } }, Action.CHALLENGE, 'POST', '/login', false, true, CHALLENGED],
+      ['GET /sofas, a page load, a GET rule says CHALLENGE: the interstitial (question 1)',
+        { actionOnSuspicious: { rules: [{ path: '^/sofas', methods: ['GET'], action: Action.CHALLENGE }] } }, Action.CHALLENGE, 'GET', '/sofas', true, true,
+        { strategy: ActionStrategy.INTERSTITIAL, actionOnSuspicious: Action.CHALLENGE }],
+      ['GET /api/x, a page load, a GET rule says ALLOW: forwarded (question 1)',
+        { actionOnSuspicious: { rules: [{ path: '^/api/', methods: ['GET'], action: Action.ALLOW }] } }, Action.CHALLENGE, 'GET', '/api/x', true, true, FORWARD],
+      ['GET /x, not a page load, methods { GET: BLOCK }: blocked',
+        { actionOnSuspicious: { methods: { GET: Action.BLOCK } } }, Action.CHALLENGE, 'GET', '/x', false, true,
+        { strategy: ActionStrategy.ACCESS_DENIED, actionOnSuspicious: Action.BLOCK }],
+      ['HEAD /x with isPageLoad true (not used: not a GET), methods { HEAD: CHALLENGE }: the CAPTCHA',
+        { actionOnSuspicious: { methods: { HEAD: Action.CHALLENGE } } }, Action.CHALLENGE, 'HEAD', '/x', true, true, CHALLENGED],
+      ['POST /x with isPageLoad true (not used), no default: forwarded',
+        {}, Action.CHALLENGE, 'POST', '/x', true, true, FORWARD],
+      ['GET /sofas, a page load, challengingStrategy ACCESS_DENIED: the interstitial, challengingStrategy is not used',
+        CHALLENGE_DENIED, Action.CHALLENGE, 'GET', '/sofas', true, true, INTERSTITIAL],
+      ['POST /x, challengingStrategy ACCESS_DENIED and methods { POST: CHALLENGE }: ACCESS_DENIED, as before (not a page load)',
+        { ...CHALLENGE_DENIED, actionOnSuspicious: { methods: { POST: Action.CHALLENGE } } }, Action.CHALLENGE, 'POST', '/x', false, true,
+        { strategy: ActionStrategy.ACCESS_DENIED }],
+      ['a BLOCK verdict with blockingStrategy CAPTCHA, GET /x, a page load: the CAPTCHA page (a block never gets the interstitial)',
+        BLOCK_AS_CAPTCHA, Action.BLOCK, 'GET', '/x', true, true, PAGE],
+      ['a BLOCK verdict with blockingStrategy CAPTCHA and methods { POST: CHALLENGE }, POST /x: the CAPTCHA, as before',
+        { ...BLOCK_AS_CAPTCHA, actionOnSuspicious: { methods: { POST: Action.CHALLENGE } } }, Action.BLOCK, 'POST', '/x', false, true, CHALLENGED],
+      ['GET /sofas, the page-load fact not passed: the CAPTCHA page, as before',
+        {}, Action.CHALLENGE, 'GET', '/sofas', undefined, true, PAGE],
+      ['GET /sofas, the page-load fact null: the CAPTCHA page, as before',
+        {}, Action.CHALLENGE, 'GET', '/sofas', null, true, PAGE],
+      ['PROPFIND /x with isPageLoad true: forwarded, not one of the seven methods',
+        {}, Action.CHALLENGE, 'PROPFIND', '/x', true, true, FORWARD],
+      ['GET /sofas, a page load, the fifth argument not passed: the CAPTCHA page',
+        {}, Action.CHALLENGE, 'GET', '/sofas', true, undefined, PAGE],
+      ['GET /sofas, a page load, the fifth argument false: the CAPTCHA page',
+        {}, Action.CHALLENGE, 'GET', '/sofas', true, false, PAGE],
+      ['GET /sofas, a page load, the fifth argument 1 (not exactly true, forced past the type): the CAPTCHA page',
+        {}, Action.CHALLENGE, 'GET', '/sofas', true, 1 as any, PAGE],
+      ['no fifth argument (CloudFront), an interstitial block that is on, challengingStrategy ACCESS_DENIED, GET /sofas, a page load: ACCESS_DENIED',
+        { ...CHALLENGE_DENIED, interstitial: { enabled: true, tag: CONSOLE_LINE } }, Action.CHALLENGE, 'GET', '/sofas', true, undefined,
+        { strategy: ActionStrategy.ACCESS_DENIED }],
+      ['POST /x, challengingStrategy ACCESS_DENIED, no default: ACCESS_DENIED, as before (not a page load)',
+        CHALLENGE_DENIED, Action.CHALLENGE, 'POST', '/x', false, true, { strategy: ActionStrategy.ACCESS_DENIED }],
+      ['GET /api/x, not a page load, challengingStrategy ACCESS_DENIED: ACCESS_DENIED, as before',
+        CHALLENGE_DENIED, Action.CHALLENGE, 'GET', '/api/x', false, true, { strategy: ActionStrategy.ACCESS_DENIED }],
+      ['HEAD /x with isPageLoad true (not used: not a GET), challengingStrategy ACCESS_DENIED: ACCESS_DENIED, as before',
+        CHALLENGE_DENIED, Action.CHALLENGE, 'HEAD', '/x', true, true, { strategy: ActionStrategy.ACCESS_DENIED }],
+      ['GET /sofas, a page load, challengingStrategy NOT_FOUND, a GET rule says ALLOW: forwarded (question 1), challengingStrategy is not used',
+        { challengingStrategy: ActionStrategy.NOT_FOUND, actionOnSuspicious: { rules: [{ path: '^/sofas', methods: ['GET'], action: Action.ALLOW }] } },
+        Action.CHALLENGE, 'GET', '/sofas', true, true, FORWARD],
+      ['GET /sofas, the page-load fact 1 (not exactly true, forced past the type): the CAPTCHA page, as before',
+        {}, Action.CHALLENGE, 'GET', '/sofas', 1 as any, true, PAGE],
+      ['get /sofas, a page load: the interstitial, a GET in any case is a GET',
+        {}, Action.CHALLENGE, 'get', '/sofas', true, true, INTERSTITIAL],
+    ];
+
+    test.each(INTERSTITIAL_ROWS)('the interstitial: %s', (_, config, action, method, path, isPageLoad, interstitialOn, expected) => {
+      // Arrange
+      const s = svc(config);
+
+      // Act & Assert
+      expect(s.getStrategyForRequest(action, method, path, isPageLoad, interstitialOn)).toEqual(expected);
+    });
+
+    // Each row above whose request is not a GET page load, with the fifth argument true.
+    test.each(INTERSTITIAL_ROWS.filter(([, , , method, , isPageLoad]) => !(method.toUpperCase() === 'GET' && isPageLoad === true)))(
+      'the interstitial on, a request that is not a GET page load gets the answer it gets without the fifth argument: %s',
+      (_, config, action, method, path, isPageLoad) => {
+        // Arrange
+        const s = svc(config);
+
+        // Act & Assert
+        expect(s.getStrategyForRequest(action, method, path, isPageLoad, true))
+          .toEqual(s.getStrategyForRequest(action, method, path, isPageLoad));
+      });
   });
 
   describe('getActionOnSuspicious', () => {
@@ -379,6 +712,14 @@ describe('RTIHelperService', () => {
 
     test('matches the method in any case', () => {
       expect(svc({ methods: { POST: Action.BLOCK } }).getActionOnSuspicious('post', '/x')).toBe(Action.BLOCK);
+    });
+
+    test.each([
+      ['a rule that names POST', { rules: [{ path: '^/login$', methods: ['POST'], action: Action.BLOCK }] }],
+      ['a rule without methods', { rules: [{ path: '^/login$', action: Action.BLOCK }] }],
+    ])('matches a method in another case against %s', (_, settings) => {
+      // Act & Assert
+      expect(svc(settings).getActionOnSuspicious('post', '/login')).toBe(Action.BLOCK);
     });
 
     test('a matching rule wins over the method default; the first match wins', () => {
@@ -406,14 +747,32 @@ describe('RTIHelperService', () => {
       expect(s.getActionOnSuspicious('POST', '/x')).toBe(Action.REDIRECT);
     });
 
-    test.each(['GET', 'HEAD', 'CONNECT', 'TRACE'])('%s is always ALLOW here (not a body method)', (method) => {
-      const s = svc({ rules: [{ path: '.*', action: Action.BLOCK }] });
+    test.each([
+      ['a rule that names it decides', { rules: [{ path: '^/api/', methods: ['GET', 'HEAD'], action: Action.BLOCK }] }, Action.BLOCK],
+      ['its default decides', { methods: { GET: Action.REDIRECT, HEAD: Action.REDIRECT } }, Action.REDIRECT],
+      ['with neither, it is ALLOW', { methods: { POST: Action.BLOCK } }, Action.ALLOW],
+      ['a rule without methods does not cover it, so it is ALLOW', { rules: [{ path: '^/api/', action: Action.BLOCK }] }, Action.ALLOW],
+    ])('GET and HEAD: %s', (_, settings, expected) => {
+      // Arrange
+      const s = svc(settings);
+
+      // Act & Assert
+      expect(s.getActionOnSuspicious('GET', '/api/cart')).toBe(expected);
+      expect(s.getActionOnSuspicious('HEAD', '/api/cart')).toBe(expected);
+    });
+
+    test.each(['CONNECT', 'TRACE', 'PROPFIND'])('%s is ALLOW here: not one of the seven methods, so no rule or default is used', (method) => {
+      // Arrange: a rule and a default that name the method, forced past the type
+      const s = svc({ methods: { [method]: Action.BLOCK }, rules: [{ path: '.*', methods: [method], action: Action.BLOCK }] });
+
+      // Act & Assert
       expect(s.getActionOnSuspicious(method, '/x')).toBe(Action.ALLOW);
     });
 
-    test.each([undefined, 'BLOCK', 99, -1, null])('a value that is not an Action (%j) is ALLOW, so a typo never blocks', (value) => {
+    test.each([undefined, 'BLOCK', 99, -1, null])('a value that is not an Action (%j) counts as ALLOW', (value) => {
       expect(svc({ methods: { POST: value } }).getActionOnSuspicious('POST', '/x')).toBe(Action.ALLOW);
-      expect(svc({ rules: [{ path: '.*', action: value }] }).getActionOnSuspicious('POST', '/x')).toBe(Action.ALLOW);
+      // The rule still decides: the default behind it is not used.
+      expect(svc({ methods: { POST: Action.BLOCK }, rules: [{ path: '.*', action: value }] }).getActionOnSuspicious('POST', '/x')).toBe(Action.ALLOW);
     });
   });
 
@@ -428,16 +787,27 @@ describe('RTIHelperService', () => {
 
     test('names every problem: an unknown method, a value that is not an Action, a bad regex', () => {
       const problems = new RTIHelperService({ actionOnSuspicious: {
-        methods: { GET: Action.BLOCK, POST: 'BLOCK' },
-        rules: [{ path: '([', methods: ['HEAD'], action: 7 }],
+        methods: { FETCH: Action.BLOCK, POST: 'BLOCK' },
+        rules: [{ path: '([', methods: ['FETCH'], action: 7 }],
       } } as any).validateActionOnSuspicious();
       expect(problems).toEqual([
-        "actionOnSuspicious.methods: 'GET' is not one of POST, PUT, PATCH, DELETE, OPTIONS",
+        "actionOnSuspicious.methods: 'FETCH' is not one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
         'actionOnSuspicious.methods.POST: "BLOCK" is not an Action',
         "actionOnSuspicious.rules[0].path: '([' is not a valid regex",
-        "actionOnSuspicious.rules[0].methods: 'HEAD' is not one of POST, PUT, PATCH, DELETE, OPTIONS",
+        "actionOnSuspicious.rules[0].methods: 'FETCH' is not one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
         'actionOnSuspicious.rules[0].action: 7 is not an Action',
       ]);
+    });
+
+    test('GET and HEAD are valid in methods and in a rule: no problem', () => {
+      // Act
+      const problems = new RTIHelperService({ actionOnSuspicious: {
+        methods: { GET: Action.ALLOW, HEAD: Action.CHALLENGE },
+        rules: [{ path: '^/api/', methods: ['GET', 'HEAD'], action: Action.ALLOW }],
+      } } as any).validateActionOnSuspicious();
+
+      // Assert
+      expect(problems).toEqual([]);
     });
 
     test('validateConfig includes these problems', () => {
@@ -445,7 +815,7 @@ describe('RTIHelperService', () => {
       expect(svc.validateConfig()).toContain('actionOnSuspicious.methods.POST: 9 is not an Action');
     });
 
-    test('a rule without methods (every method) has no problem, and a wrong one still gets its own message', () => {
+    test('a rule without methods (the five methods with a body) has no problem, and a wrong one still gets its own message', () => {
       // Act
       const found = new RTIHelperService({ actionOnSuspicious: {
         rules: [{ path: '^/api/', action: Action.BLOCK }, { path: '([', action: Action.BLOCK }],
@@ -510,6 +880,93 @@ describe('RTIHelperService', () => {
 
       // Assert
       expect(errors).toHaveLength(0);
+    });
+
+    const REDIRECT_MESSAGE = 'For redirecting as an Action you must define both redirectCodes and redirectLocation';
+
+    test.each([
+      ['redirectReasons', { redirectReasons: [1] }],
+      ['redirectTTCodes', { redirectTTCodes: [5] }],
+      ['blockingStrategy REDIRECT', { blockingStrategy: ActionStrategy.REDIRECT }],
+      ['challengingStrategy REDIRECT', { challengingStrategy: ActionStrategy.REDIRECT }],
+      ['actionOnSuspicious.methods.POST REDIRECT', { actionOnSuspicious: { methods: { POST: Action.REDIRECT } } }],
+      ['a rule with REDIRECT', { actionOnSuspicious: { rules: [{ path: '^/login$', methods: ['POST'], action: Action.REDIRECT }] } }],
+      ['interstitial.onSecondVerdict REDIRECT', { interstitial: { onSecondVerdict: Action.REDIRECT } }],
+      ['interstitial.onSessionNotFound REDIRECT', { interstitial: { onSessionNotFound: Action.REDIRECT } }],
+    ])('redirectLocation with %s gives no message: that setting can redirect', (_, settings) => {
+      // Arrange
+      const svc = new RTIHelperService({ redirectLocation: 'https://x', ...settings } as any);
+
+      // Act & Assert
+      expect(svc.validateConfig()).toEqual([]);
+    });
+
+    test.each([
+      ['nothing else', {}],
+      ['each of those settings at a value that can not redirect', {
+        redirectTTCodes: [],
+        blockingStrategy: ActionStrategy.NOT_FOUND,
+        challengingStrategy: ActionStrategy.CAPTCHA,
+        actionOnSuspicious: { methods: { POST: Action.BLOCK }, rules: [{ path: '^/login$', methods: ['POST'], action: Action.CHALLENGE }] },
+        interstitial: { onSecondVerdict: Action.BLOCK, onSessionNotFound: Action.CHALLENGE },
+      }],
+    ])('redirectLocation with %s still gives the message', (_, settings) => {
+      // Arrange
+      const svc = new RTIHelperService({ redirectLocation: 'https://x', ...settings } as any);
+
+      // Act & Assert
+      expect(svc.validateConfig()).toEqual([REDIRECT_MESSAGE]);
+    });
+
+    const MISSING_LOCATION_MESSAGE = 'redirectLocation is not set, but a setting can redirect (blockingStrategy or challengingStrategy REDIRECT, Action.REDIRECT in actionOnSuspicious or interstitial, or redirectTTCodes): those visitors would be sent to https://www.cheq.ai/';
+
+    test.each([
+      ['redirectTTCodes', { redirectTTCodes: [5] }],
+      ['blockingStrategy REDIRECT', { blockingStrategy: ActionStrategy.REDIRECT }],
+      ['challengingStrategy REDIRECT', { challengingStrategy: ActionStrategy.REDIRECT }],
+      ['actionOnSuspicious.methods.POST REDIRECT', { actionOnSuspicious: { methods: { POST: Action.REDIRECT } } }],
+      ['a rule with REDIRECT', { actionOnSuspicious: { rules: [{ path: '^/login$', methods: ['POST'], action: Action.REDIRECT }] } }],
+      ['interstitial.onSecondVerdict REDIRECT', { interstitial: { onSecondVerdict: Action.REDIRECT } }],
+      ['interstitial.onSessionNotFound REDIRECT', { interstitial: { onSessionNotFound: Action.REDIRECT } }],
+    ])('%s without a redirectLocation gives the missing-location message', (_, settings) => {
+      // Arrange
+      const left = new RTIHelperService({ ...settings } as any);
+      const empty = new RTIHelperService({ redirectLocation: '', ...settings } as any);
+
+      // Act & Assert
+      expect(left.validateConfig()).toEqual([MISSING_LOCATION_MESSAGE]);
+      expect(empty.validateConfig()).toEqual([MISSING_LOCATION_MESSAGE]);
+    });
+
+    test('redirectReasons alone without a redirectLocation keeps its own message only', () => {
+      // Arrange
+      const svc = new RTIHelperService({ redirectReasons: [1] } as any);
+
+      // Act & Assert
+      expect(svc.validateConfig()).toEqual([REDIRECT_MESSAGE]);
+    });
+
+    test('redirectReasons and blockingStrategy REDIRECT without a redirectLocation give both messages', () => {
+      // Arrange
+      const svc = new RTIHelperService({ redirectReasons: [1], blockingStrategy: ActionStrategy.REDIRECT } as any);
+
+      // Act & Assert
+      expect(svc.validateConfig()).toEqual([REDIRECT_MESSAGE, MISSING_LOCATION_MESSAGE]);
+    });
+
+    test('settings that can not redirect give no message without a redirectLocation', () => {
+      // Arrange: each of those settings at a value that can not redirect
+      const settings = {
+        redirectTTCodes: [],
+        blockingStrategy: ActionStrategy.NOT_FOUND,
+        challengingStrategy: ActionStrategy.CAPTCHA,
+        actionOnSuspicious: { methods: { POST: Action.BLOCK }, rules: [{ path: '^/login$', methods: ['POST'], action: Action.CHALLENGE }] },
+        interstitial: { onSecondVerdict: Action.BLOCK, onSessionNotFound: Action.CHALLENGE },
+      };
+
+      // Act & Assert
+      expect(new RTIHelperService(settings as any).validateConfig()).toEqual([]);
+      expect(new RTIHelperService({ redirectLocation: '', ...settings } as any).validateConfig()).toEqual([]);
     });
   });
   // #endregion validateConfig Method Tests

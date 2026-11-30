@@ -1,4 +1,4 @@
-// cspell:ignore cheq rayid bodyless
+// cspell:ignore cheq rayid bodyless prerender xhtml
 import { describe, test, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { RTIStatelessUtils } from './rti-stateless-utils';
@@ -56,6 +56,7 @@ describe('RTIStatelessUtils', () => {
     test.each([
       [true, 'no strategy (ALLOW)', null],
       [true, 'CAPTCHA', ActionStrategy.CAPTCHA],
+      [true, 'INTERSTITIAL', ActionStrategy.INTERSTITIAL],
       [false, 'ACCESS_DENIED', ActionStrategy.ACCESS_DENIED],
       [false, 'NOT_FOUND', ActionStrategy.NOT_FOUND],
       [false, 'REDIRECT', ActionStrategy.REDIRECT],
@@ -69,7 +70,7 @@ describe('RTIStatelessUtils', () => {
 
     test('covers every ActionStrategy (a new strategy must be added to the table above)', () => {
       // Arrange
-      const tested = [ActionStrategy.CAPTCHA, ActionStrategy.ACCESS_DENIED, ActionStrategy.NOT_FOUND, ActionStrategy.REDIRECT];
+      const tested = [ActionStrategy.CAPTCHA, ActionStrategy.ACCESS_DENIED, ActionStrategy.NOT_FOUND, ActionStrategy.REDIRECT, ActionStrategy.INTERSTITIAL];
 
       // Act & Assert
       expect(Object.values(ActionStrategy).filter(v => typeof v === 'number').sort()).toEqual([...tested].sort());
@@ -151,6 +152,105 @@ describe('RTIStatelessUtils', () => {
     });
   });
   // #endregion isBodylessMethod Method Tests
+
+  // #region isPageLoad Method Tests
+  describe('isPageLoad', () => {
+    const utils = new RTIStatelessUtils();
+
+    // The rule's table, one row per value of each cell. A header left out of the object is not there.
+    test.each([
+      // Sec-Fetch-Dest decides
+      ['GET', { secFetchDest: 'document', accept: '*/*' }, true],
+      ['GET', { secFetchDest: 'document' }, true],
+      ['get', { secFetchDest: ' Document ' }, true],
+      ['GET', { secFetchDest: 'empty', accept: 'text/html' }, false],
+      ['GET', { secFetchDest: 'iframe', accept: 'text/html' }, false],
+      ['GET', { secFetchDest: 'image', accept: 'text/html' }, false],
+      ['GET', { secFetchDest: 'script', accept: 'text/html' }, false],
+      // no Sec-Fetch-Dest: Accept decides
+      ['GET', { accept: 'text/html,application/xhtml+xml,*/*;q=0.8' }, true],
+      ['GET', { secFetchDest: '', accept: 'text/html,application/xhtml+xml,*/*;q=0.8' }, true],
+      ['GET', { accept: 'TEXT/HTML' }, true],
+      ['GET', { accept: '*/*' }, false],
+      // neither header has a value: the GET counts as a page load, as before
+      ['GET', {}, true],
+      ['GET', { accept: '' }, true],
+      ['GET', { secFetchDest: '  ' }, true],
+      ['GET', { secFetchDest: '  ', accept: '' }, true],
+      // Sec-Purpose and Purpose are not read here (isPrefetch reads them): a prefetch of a page is a page load
+      ['GET', { secPurpose: 'prefetch', secFetchDest: 'document', accept: 'text/html' }, true],
+      ['GET', { secPurpose: 'prefetch;prerender', secFetchDest: 'document', accept: 'text/html' }, true],
+      ['GET', { purpose: 'prefetch', accept: 'text/html' }, true],
+      ['GET', { secPurpose: 'prefetch', secFetchDest: 'empty' }, false],
+      // only a GET is a page load
+      ['HEAD', { secFetchDest: 'document', accept: 'text/html' }, false],
+      ['POST', { secFetchDest: 'document', accept: 'text/html' }, false],
+      ['PUT', { secFetchDest: 'document', accept: 'text/html' }, false],
+      ['PATCH', { secFetchDest: 'document', accept: 'text/html' }, false],
+      ['DELETE', { secFetchDest: 'document', accept: 'text/html' }, false],
+      ['OPTIONS', { secFetchDest: 'document', accept: 'text/html' }, false],
+    ])('%s with %j is a page load: %s', (method, headers, expected) => {
+      // Act & Assert
+      expect(utils.isPageLoad(method, headers)).toBe(expected);
+    });
+
+    test.each([
+      ['a missing header given as null', 'GET', { secFetchDest: null, accept: null }, true],
+      ['a prefetch header in upper case is not read either', 'GET', { secPurpose: 'PREFETCH', secFetchDest: 'document' }, true],
+      ['an Accept sent twice, joined with ", " and judged as one value', 'GET', { accept: 'application/json, text/html' }, true],
+      ['a Sec-Fetch-Dest sent twice, joined with ", ": the whole value is not document', 'GET', { secFetchDest: 'document, document' }, false],
+    ])('%s: %s with %j is a page load: %s', (_, method, headers, expected) => {
+      // Act & Assert
+      expect(utils.isPageLoad(method, headers)).toBe(expected);
+    });
+  });
+  // #endregion isPageLoad Method Tests
+
+  // #region hasPageLoadHeaders Method Tests
+  describe('hasPageLoadHeaders', () => {
+    const utils = new RTIStatelessUtils();
+
+    test.each([
+      ['no header', {}],
+      ['both null', { secFetchDest: null, accept: null }],
+      ['only spaces and an empty value', { secFetchDest: '  ', accept: '' }],
+      ['only Sec-Purpose and Purpose', { secPurpose: 'prefetch', purpose: 'prefetch' }],
+    ])('false for %s: neither Sec-Fetch-Dest nor Accept has a value', (_, headers) => {
+      // Act & Assert
+      expect(utils.hasPageLoadHeaders(headers)).toBe(false);
+    });
+
+    test.each([
+      ['Sec-Fetch-Dest', { secFetchDest: 'empty' }],
+      ['Accept', { accept: '*/*' }],
+    ])('true when %s has a value', (_, headers) => {
+      // Act & Assert
+      expect(utils.hasPageLoadHeaders(headers)).toBe(true);
+    });
+  });
+  // #endregion hasPageLoadHeaders Method Tests
+
+  // #region isPrefetch Method Tests
+  describe('isPrefetch', () => {
+    const utils = new RTIStatelessUtils();
+
+    // Sec-Purpose or Purpose contains "prefetch", in any case. A missing, null or blank header has no value.
+    test.each([
+      [{ secPurpose: 'prefetch' }, true],
+      [{ secPurpose: 'prefetch;prerender' }, true],
+      [{ secPurpose: 'prefetch;anonymous-client-ip' }, true],
+      [{ purpose: 'Prefetch' }, true],
+      [{ secPurpose: 'prefetch', purpose: 'prefetch' }, true],
+      [{ secPurpose: 'prerender' }, false],
+      [{ secPurpose: '  ', purpose: '' }, false],
+      [{ secPurpose: null, purpose: null }, false],
+      [{}, false],
+    ])('%j is a prefetch: %s', (headers, expected) => {
+      // Act & Assert
+      expect(utils.isPrefetch(headers)).toBe(expected);
+    });
+  });
+  // #endregion isPrefetch Method Tests
 
   // #region isAction Method Tests
   describe('isAction', () => {
@@ -1103,8 +1203,8 @@ describe('RTIStatelessUtils', () => {
         ['a C1 control (U+0080)', '\u0080'],
         ['a C1 control (U+009F)', '\u009F'],
         ['a no-break space (U+00A0)', ' '],
-        ['a line separator (U+2028)', ' '],
-        ['a paragraph separator (U+2029)', ' '],
+        ['a line separator (U+2028)', '\u2028'],
+        ['a paragraph separator (U+2029)', '\u2029'],
         ['a byte-order mark (U+FEFF)', '﻿'],
         ['a fullwidth solidus (U+FF0F)', '／'],
         ['a fullwidth reverse solidus (U+FF3C)', '＼'],
@@ -1325,6 +1425,79 @@ describe('RTIStatelessUtils', () => {
         expect(normalizeHost('.shop.com')).toBe('.shop.com');
         expect(normalizeHost('shop..com')).toBe('shop..com');
         expect(normalizeHost('shop\\com')).toBe('shop\\com');
+      });
+    });
+
+    describe('the tail it trims: dots and whatever \\s matches, nothing else', () => {
+      // Built from code points, so the source shows which character each row holds.
+      const NO_BREAK_SPACE = String.fromCharCode(0x00a0);
+      const BYTE_ORDER_MARK = String.fromCharCode(0xfeff);
+      const LINE_SEPARATOR = String.fromCharCode(0x2028);
+      const PARAGRAPH_SEPARATOR = String.fromCharCode(0x2029);
+      const IDEOGRAPHIC_SPACE = String.fromCharCode(0x3000);
+      const ZERO_WIDTH_SPACE = String.fromCharCode(0x200b);
+
+      test.each([
+        ['a dot', '.'],
+        ['a space', ' '],
+        ['a tab', '\t'],
+        ['a line feed', '\n'],
+        ['a carriage return', '\r'],
+        ['a vertical tab', '\v'],
+        ['a form feed', '\f'],
+        ['a no-break space (U+00A0)', NO_BREAK_SPACE],
+        ['a byte-order mark (U+FEFF)', BYTE_ORDER_MARK],
+        ['a line separator (U+2028)', LINE_SEPARATOR],
+        ['a paragraph separator (U+2029)', PARAGRAPH_SEPARATOR],
+        ['an ideographic space (U+3000)', IDEOGRAPHIC_SPACE],
+      ])('trims %s at the end, also before a trailing dot', (_, ch) => {
+        // Act & Assert
+        expect(normalizeHost(`shop.com${ch}`)).toBe('shop.com');
+        expect(normalizeHost(`shop.com${ch}.`)).toBe('shop.com');
+      });
+
+      test.each([
+        ['dots, a space and a tab', 'shop.com. .\t.', 'shop.com'],
+        ['dots and Unicode spaces', `shop.com.${NO_BREAK_SPACE}.${IDEOGRAPHIC_SPACE}.${LINE_SEPARATOR}.`, 'shop.com'],
+        ['only dots and spaces', '. . .', ''],
+        ['only dots and Unicode spaces', `.${NO_BREAK_SPACE}.${PARAGRAPH_SEPARATOR}.${BYTE_ORDER_MARK}.`, ''],
+      ])('trims a mixed tail: %s (%j)', (_, value, expected) => {
+        // Act & Assert
+        expect(normalizeHost(value)).toBe(expected);
+      });
+
+      test.each([
+        ['a hyphen', 'shop.com-'],
+        ['an underscore', 'shop.com_'],
+        ['a zero-width space (U+200B, not matched by \\s)', `shop.com${ZERO_WIDTH_SPACE}`],
+      ])('keeps %s at the end', (_, host) => {
+        // Act & Assert
+        expect(normalizeHost(host)).toBe(host);
+      });
+    });
+
+    describe('long input', () => {
+      // The old tail trim, the regex /[\s.]+$/, ran for many seconds on these inner runs (its time grew with the
+      // square of the run's length). The default 5 s test timeout is the check.
+      test('keeps 100,000 dots between two letters (an inner run is not a tail)', () => {
+        // Arrange
+        const host = 'a' + '.'.repeat(100_000) + 'b';
+
+        // Act & Assert
+        expect(normalizeHost(host)).toBe(host);
+      });
+
+      test('keeps 100,000 spaces between two letters', () => {
+        // Arrange
+        const host = 'a' + ' '.repeat(100_000) + 'b';
+
+        // Act & Assert
+        expect(normalizeHost(host)).toBe(host);
+      });
+
+      test('trims a tail of 100,000 dots', () => {
+        // Act & Assert
+        expect(normalizeHost('shop.com' + '.'.repeat(100_000))).toBe('shop.com');
       });
     });
 

@@ -3,6 +3,8 @@ import { Mode } from "./mode.model";
 import { RTIResponse } from "./rti-response.model";
 import { ActionStrategy } from "./action-strategy.model";
 import { ActionOnSuspicious } from "./action-on-suspicious.model";
+import { InterstitialSettings } from "./interstitial.model";
+import { BlockPageSettings } from "./block-page.model";
 
 export interface Config {
   /**
@@ -86,6 +88,13 @@ export interface Config {
    * {@link ActionStrategy.REDIRECT| Redirect} will return HTTP status 302 and redirect to {@link Config.redirectLocation | Redirect Location}.
    * 
    * {@link ActionStrategy.CAPTCHA| Captcha} will trigger captcha function if configured.
+   *
+   * While the interstitial is on ({@link Config.interstitial}, Cloudflare only for now), it is not used for a GET page
+   * load that RTI wants challenged. A rule of {@link Config.actionOnSuspicious} that covers such a request still
+   * decides, and its `Action.CHALLENGE` means the interstitial. Otherwise the interstitial decides (see
+   * {@link InterstitialSettings}), and `Action.CHALLENGE` in its `onSecondVerdict` or `onSessionNotFound` means the
+   * CAPTCHA. Every other request (a POST, a HEAD, a script's fetch) gets the answer it gets with the interstitial off,
+   * this setting included. When it is set while the interstitial is on, a warning at cold start says so.
    */
   challengingStrategy?: ActionStrategy;
 
@@ -100,18 +109,47 @@ export interface Config {
   ignorePaths?: string[];
 
   /**
-   * What to do when RTI says CHALLENGE for a request with a body (POST, PUT, PATCH, DELETE, OPTIONS). GET and HEAD
-   * always get the CAPTCHA page. Every default is ALLOW: forwarded with `x-cheq-rti-result`.
-   * See {@link ActionOnSuspicious}.
+   * What to do when RTI says CHALLENGE and the request is not a page load: a request with a body (POST, PUT, PATCH,
+   * DELETE, OPTIONS), or another GET or HEAD. A page load gets the CAPTCHA page, unless a rule covers it. Every default
+   * is ALLOW: forwarded with `x-cheq-rti-result`.
+   * `methods: { GET: Action.CHALLENGE, HEAD: Action.CHALLENGE }` gives a GET or HEAD that no rule covers the CAPTCHA
+   * page, as before. See {@link ActionOnSuspicious}.
    * @example
    * ```ts
    * {
    *   methods: { POST: Action.ALLOW, PUT: Action.BLOCK },
-   *   rules: [{ path: '^/login$', methods: ['POST'], action: Action.CHALLENGE }],
+   *   rules: [
+   *     { path: '^/login$', methods: ['POST'], action: Action.CHALLENGE },
+   *     { path: '^/api/', methods: ['GET'], action: Action.ALLOW },
+   *   ],
    * }
    * ```
    */
   actionOnSuspicious?: ActionOnSuspicious;
+
+  /**
+   * The passive interstitial: a page load that RTI wants challenged first gets a short CHEQ page, which runs the
+   * customer's CHEQ tag and reloads, and RTI then decides a second time with the tag's data. Left out: no interstitial.
+   * See {@link InterstitialSettings}.
+   * Cloudflare only for now: the other CDNs do not read it.
+   */
+  interstitial?: InterstitialSettings;
+
+  /**
+   * The block page's own logo, texts and language. The block page is the white page of a 403 or 404 block
+   * ({@link ActionStrategy.ACCESS_DENIED} or {@link ActionStrategy.NOT_FOUND}). Each setting is optional:
+   * - `logoUrl`: the logo, in place of CHEQ's logo. An https:// URL of at most 200 characters.
+   * - `headline`: the heading and the `<title>`, in place of the title of the block ("Access Denied" or "Not Found").
+   *   Text of 1 to 60 characters.
+   * - `message`: the sentence under the heading, in place of "Access to this resource has been denied by security
+   *   policy.". Text of 1 to 160 characters.
+   * - `lang`: the page's language (`<html lang>`), in place of "en". A tag such as "en" or "en-US", at most 35
+   *   characters.
+   * A wrong value gets a warning at cold start, and its default. Each setting is HTML-escaped on the page. The status
+   * number, the labels of the ids and the footer stay as they are. See {@link BlockPageSettings}.
+   * Cloudflare only for now: the other CDNs do not read it.
+   */
+  blockPage?: BlockPageSettings;
 
   /**
    * List of {@link RouteToEventType} mappings
