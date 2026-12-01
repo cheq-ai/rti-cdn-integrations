@@ -4,6 +4,7 @@ import { Config } from '../../core/models/config.interface';
 import { RTIResponse } from '../../core/models/rti-response.model';
 import { Mode } from '../../core/models/mode.model';
 import { Action } from '../../core/models/action.model';
+import { ActionStrategy } from '../../core/models/action-strategy.model';
 import { createTurnstileChallenge, TurnstileSettings } from './turnstile-challenge-example';
 
 /**
@@ -132,7 +133,7 @@ export const config: CloudfrontConfig = {
     //blockingStrategy: ActionStrategy.ACCESS_DENIED, 
     
     // By default we use ActionStrategy.CAPTCHA but you can set it to REDIRECT or ACCESS_DENIED as well, but make sure to implement the relevant functions and configurations for each strategy
-    //challengingStrategy: ActionStrategy.CAPTCHA
+    //challengingStrategy: ActionStrategy.CAPTCHA,
 
     // The redirect url when decision was made to redirect the traffic
     //redirectLocation: 'https://www.cheq.ai/',
