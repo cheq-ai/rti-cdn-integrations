@@ -16,6 +16,11 @@ import { randomUUID } from 'node:crypto';
 import { stringifyRedactedEvent } from './log-redaction';
 import { ResponseHeaders } from './response-headers';
 import { RTIStatelessUtils } from '../../core/services/rti-stateless-utils';
+import { InterstitialService } from '../../core/services/interstitial.service';
+import { InterstitialFacts, InterstitialRequest, ValidMark } from '../../core/models/interstitial.model';
+import { PageLoadHeaders } from '../../core/models/page-load-headers.model';
+import { MarkSigning } from './signing';
+import { SessionRetryService } from '../../core/services/session-retry.service';
 
 export enum RequestType {
   VIEWER_REQUEST,
@@ -25,12 +30,28 @@ export enum RequestType {
 const logger = new RTIHttpsLoggerService(`${name}-${version}`, config);
 const rtiHelperService = new RTIHelperService(config);
 const rtiService = new RTIHttpsService(config);
+const markSigning = new MarkSigning();
+// The passive interstitial (README, "Interstitial"). Reads its settings once, here.
+const interstitialService = new InterstitialService(config, (key, message) => markSigning.hmacHex32(key, message));
 
-// Set only by a solved CAPTCHA (see restoreOriginalReferer), never by the client.
+// Set only by us (a solved CAPTCHA, or the interstitial's mark), never by the client.
 const ORIGINAL_REFERER_HEADER = RTIStatelessUtils.ORIGINAL_REFERER_HEADER;
+
+// The outcome word in the reload line, per RTI action. CHALLENGE gets its word in interstitialStrategy.
+const RELOAD_OUTCOMES: Partial<Record<Action, string>> = {
+    [Action.ALLOW]: "passed",
+    [Action.BLOCK]: "blocked",
+    [Action.REDIRECT]: "redirected",
+};
 
 // Our block, 404 and redirect answers, and the empty 403 for a prefetch, are never cached.
 const responseHeaders = new ResponseHeaders();
+
+// Asks RTI again when the reload comes before RTI knows the tag's session (core: SessionRetryService).
+const sessionRetry = new SessionRetryService(config, rtiHelperService, (payload) => rtiService.callRTI(payload));
+
+// Our answer to the request. `undefined` in its place means: send the request on with the verdict.
+type Answered = { result: CloudFrontRequestResult };
 
 // Once per cold start: each mistake the check finds in actionOnSuspicious, so it can be fixed. A mistake reported here
 // does not stop the Lambda (a shape TypeScript refuses, forced past it, can make the check itself throw: see
@@ -47,9 +68,14 @@ if (config.challenge && !config.isChallengeResponse) {
     console.warn("[challenge] config.isChallengeResponse is not set: replies to the challenge page are not recognized (see Implementing a Custom Challenge in the README)");
 }
 
+// Once per cold start: one warning per problem in config.interstitial.
+for (const problem of interstitialService.problems) {
+    console.warn(`[interstitial] ${problem} (see "Interstitial" in the README)`);
+}
+
 // The warning about missing page-load headers was logged in this cold start (see handle). Set by the first
-// origin-request GET that RTI wants challenged, that gets the CAPTCHA strategy, has neither Sec-Fetch-Dest nor Accept
-// and is not a prefetch, while the CAPTCHA is on. It holds nothing of that request.
+// origin-request GET that RTI wants challenged, that gets a page (the CAPTCHA or the interstitial), has neither
+// Sec-Fetch-Dest nor Accept and is not a prefetch. It holds nothing of that request.
 let pageLoadHeadersWarned = false;
 
 export const handle = async (event: CloudFrontRequestEvent, requestType: RequestType): Promise<CloudFrontRequestResult> => {
@@ -72,7 +98,7 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
     // A client must not be able to hand the origin its own verdict: on paths that return without one (ignored
     // path, RTI error, challenge error) its copy would reach the origin. CloudFront lowercases header names.
     delete cfRequest.headers["x-cheq-rti-result"];
-    // Same for the original Referer: only a solved CAPTCHA sets it, never the client.
+    // Same for the original Referer: only we set it, never the client.
     delete cfRequest.headers[ORIGINAL_REFERER_HEADER];
     restoreOriginalReferer(cfRequest);
 
@@ -84,6 +110,24 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
         if (rtiHelperService.shouldIgnore(requestURL.pathname)) {
             return cfRequest;
         }
+
+        // Whether the request is a page load, worked out once, before RTI is called.
+        // Header names are in lower case, and a header sent more than once comes as several values (AWS docs,
+        // "Lambda@Edge event structure"): they are joined with ", ", as for the JA3 header below.
+        const headerValue = (name: string) => cfRequest.headers[name]?.map((kv) => kv.value).join(', ');
+        const pageLoadHeaders: PageLoadHeaders = {
+            secFetchDest: headerValue("sec-fetch-dest"),
+            accept: headerValue("accept"),
+            secPurpose: headerValue("sec-purpose"),
+            purpose: headerValue("purpose"),
+        };
+        const pageLoad = rtiHelperService.isPageLoad(cfRequest.method, pageLoadHeaders);
+
+        // The interstitial's mark cookie (_cq_it), read before RTI is called.
+        const mark = interstitialService.on ? await readMark(event, cfRequest, requestURL, pageLoad) : undefined;
+        // "cookie" mode: keep the mark's original Referer here, for a CAPTCHA on this request only.
+        const keptReferer = mark?.referer !== undefined && interstitialService.settings!.originalRefererVia === "cookie"
+            && !cfRequest.headers[ORIGINAL_REFERER_HEADER] ? mark.referer : undefined;
 
         // Build RTI request payload
         const startRTI = Date.now();
@@ -99,6 +143,8 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
             channel: "cloudfront-cdn-integration",
             customId1: rtiHelperService.getEventType(requestURL.pathname, cfRequest.method),
             customId2: getCfRequestId(event), // set the cloudfront request id for monitoring
+            // A valid mark for this page: the ray id of RTI call 1, so the two calls can be joined.
+            customId3: mark?.forThisPage ? `interstitial:${mark.firstRayId}` : undefined,
             endUserParams: {
                 clientIp: cfRequest.clientIp,
                 requestUrl: requestURL.href,
@@ -127,22 +173,28 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
         }
 
         // Call RTI service
-        const rtiResponse = await rtiService.callRTI(payload);
+        let rtiResponse = await rtiService.callRTI(payload);
+        const firstCallMs = Date.now() - startRTI;
 
         if (isDebugEnabled) {
             console.log(`RTI Response: ${JSON.stringify(rtiResponse)}`);
         }
 
         if (config.telemetry) {
-            await logger.info(`rti_duration: ${Date.now() - startRTI}`);
+            await logger.info(`rti_duration: ${firstCallMs}`);
         }
 
         // Get action from RTI response and handle accordingly
-        const action = rtiHelperService.getAction(rtiResponse);
+        let action = rtiHelperService.getAction(rtiResponse);
 
         if (isDebugEnabled) {
             const actionName = Action[action];
             console.log(`action upon response: ${actionName ? `${actionName} (${action})` : action}`);
+        }
+
+        // MONITORING mode: no request gets the interstitial, but a line says when a page load would get it.
+        if (interstitialService.on && config.mode === Mode.MONITORING) {
+            await logWouldShow(event, cfRequest, requestURL, rtiResponse, pageLoad, pageLoadHeaders, mark);
         }
 
         // RTI's action as a strategy. When RTI says CHALLENGE and the strategy is CAPTCHA, the CAPTCHA page is not the
@@ -158,17 +210,17 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
         // the origin request carries is set by the origin request policy and the cache key of the cache policy (AWS
         // docs, "Control origin requests with a policy"; legacy cache settings: see the README), so there they must
         // include Sec-Fetch-Dest and Accept (the warning below says so once per cold start).
-        // Header names are in lower case, and a header sent more than once comes as several values (AWS docs,
-        // "Lambda@Edge event structure"): they are joined with ", ", as for the JA3 header above.
-        const headerValue = (name: string) => cfRequest.headers[name]?.map((kv) => kv.value).join(', ');
-        const pageLoadHeaders = {
-            secFetchDest: headerValue("sec-fetch-dest"),
-            accept: headerValue("accept"),
-            secPurpose: headerValue("sec-purpose"),
-            purpose: headerValue("purpose"),
-        };
-        const pageLoad = rtiHelperService.isPageLoad(cfRequest.method, pageLoadHeaders);
-        const { strategy: actionStrategy, actionOnSuspicious } = rtiHelperService.getStrategyForRequest(action, cfRequest.method, requestURL.pathname, pageLoad);
+        // While the interstitial is on, a page load gets the interstitial page instead (see interstitialStrategy).
+        let { strategy: actionStrategy, actionOnSuspicious } = rtiHelperService.getStrategyForRequest(action, cfRequest.method, requestURL.pathname, pageLoad, interstitialService.on);
+
+        // The reload came before RTI knows the tag's session: wait and ask RTI again, a few times.
+        if (sessionRetry.isReloadBeforeSession(actionStrategy, mark, pvidCookie, rtiResponse)) {
+            const later = await sessionRetry.askAgain(payload, { method: cfRequest.method, path: requestURL.pathname, pageLoad }, firstCallMs,
+                (e) => logInterstitialError(event, e));
+            if (later) {
+                ({ rtiResponse, action, actionStrategy, actionOnSuspicious } = later);
+            }
+        }
 
         // Every value as its name and its raw value. Cannot throw: a value with no name (null, undefined, an unknown number)
         // reads as "none" next to the raw value. actionOnSuspicious is set only when it decided (a rule or a method's
@@ -183,6 +235,7 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
         // redirects to original_url). Forwarded instead, the origin would get the form fields in place of the visitor's query string.
         // Checked before the session waiver (two tabs, Back, refresh). Only for ALLOW or CAPTCHA (isChallengeReplyAllowed):
         // any other strategy (blocks, 404s, redirects) is enforced as usual.
+        // A CAPTCHA can come after the interstitial, so INTERSTITIAL counts too.
         if (rtiHelperService.isChallengeReplyAllowed(actionStrategy) && await shouldAnswerChallengeReply(event, cfRequest)) {
             if (isDebugEnabled) {
                 console.log("challenge reply, passing it to challenge");
@@ -194,83 +247,35 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
         // counted as a page load above. The origin request policy is the place to fix it. Only while the CAPTCHA is on
         // (config.challenge is set), and not for a prefetch: without a challenge the GET is forwarded, and a prefetch
         // gets an empty 403 below, so "gets the challenge page" would not be true.
+        // The interstitial page gets the same warning.
         // A reply to the challenge page does not count: it returned above, whatever isPageLoad said.
-        if (!pageLoadHeadersWarned && config.challenge && requestType === RequestType.ORIGIN_REQUEST
+        const pageInPlay = actionStrategy === ActionStrategy.INTERSTITIAL ? "interstitial"
+            : actionStrategy === ActionStrategy.CAPTCHA && config.challenge ? "challenge page" : undefined;
+        if (!pageLoadHeadersWarned && pageInPlay && requestType === RequestType.ORIGIN_REQUEST
             && cfRequest.method.toUpperCase() === 'GET' && action === Action.CHALLENGE
-            && actionStrategy === ActionStrategy.CAPTCHA && !rtiHelperService.hasPageLoadHeaders(pageLoadHeaders)
+            && !rtiHelperService.hasPageLoadHeaders(pageLoadHeaders)
             && !rtiHelperService.isPrefetch(pageLoadHeaders)) {
             pageLoadHeadersWarned = true;
-            console.warn('[config] a GET that RTI wants challenged has no Sec-Fetch-Dest and no Accept header, so it is handled as a page load and gets the challenge page. At origin-request the origin request policy must forward both headers (see "Which request gets a page" in the README)');
+            console.warn(`[config] a GET that RTI wants challenged has no Sec-Fetch-Dest and no Accept header, so it is handled as a page load and gets the ${pageInPlay}. At origin-request the origin request policy must forward both headers (see "Which request gets a page" in the README)`);
+        }
+
+        // The reload line for ALLOW, BLOCK or REDIRECT. For CHALLENGE it is sent in interstitialStrategy.
+        const reloadOutcome = RELOAD_OUTCOMES[action];
+        if (reloadOutcome !== undefined) {
+            await sendReloadLine(event, reloadOutcome, mark, pageLoad, pageLoadHeaders, rtiResponse);
         }
 
         // If action is not allow, return the corresponding response to client based on action strategy
         if (action !== Action.ALLOW) {
-            switch (actionStrategy) {
-                case ActionStrategy.ACCESS_DENIED:
-                    return blockPage('403', 'Access Denied', event, rtiResponse);
-                case ActionStrategy.NOT_FOUND:
-                    return blockPage('404', 'Not Found', event, rtiResponse);
-                case ActionStrategy.REDIRECT:
-                    const headers: CloudFrontHeaders = {
-                        'x-cheq-cdn-request-id': [{ key: 'x-cheq-cdn-request-id', value: getCfRequestId(event) }],
-                        'x-cheq-id': [{ key: 'x-cheq-id', value: rtiResponse.ids.rayId }],
-                        'x-cheq-page-view-id': [{ key: 'x-cheq-page-view-id', value: rtiResponse.ids.pageViewId ?? '' }],
-                        location: [{ key: 'location', value: config.redirectLocation || "https://www.cheq.ai/" }],
-                        ...responseHeaders.noStore(),
-                    };
-                    return {
-                        status: '302',
-                        headers,
-                    };
-                case ActionStrategy.CAPTCHA:
-                    try {
-                        if (config.challenge) {
-                            // A visitor who already solved the challenge (valid _cq_se session) is not challenged
-                            // again: forward with the real verdict. Only the CAPTCHA is waived, never a block,
-                            // 404 or redirect. If validateChallenge throws, the catch below fails open.
-                            if (await isValidChallenge(cfRequest, isDebugEnabled)) {
-                                if (isDebugEnabled) {
-                                    console.log("valid challenge session, waiving CAPTCHA");
-                                }
-                                break;
-                            }
-                            // This branch gets a GET page load, a request that a rule or a method's default of
-                            // actionOnSuspicious sends to the CAPTCHA, and a GET or HEAD that RTI wants blocked with
-                            // blockingStrategy: CAPTCHA (see "Which request gets a page" in the README).
-                            // A prefetch (Sec-Purpose or Purpose contains prefetch) gets an empty 403 in place of the
-                            // challenge page: MDN's "Speculation Rules API" says a page answered with a status outside
-                            // 200 to 299 is not prefetched or prerendered, so the browser does not keep this page.
-                            // Nobody ran this in a browser here. The owner's decision of 2026-11-23.
-                            // Known limit, not fixed on purpose (the owner's decision of 2026-11-23): a page that a
-                            // site names in <link rel="prefetch"> is asked for with Sec-Fetch-Dest: empty. Where that
-                            // header reaches this function, it is not a page load and, as shipped, does not get here:
-                            // it is forwarded with the verdict (the JSDoc of RTIStatelessUtils.isPrefetch; README,
-                            // "Known limits", which also says what happens at origin-request without that header).
-                            if (rtiHelperService.isPrefetch(pageLoadHeaders)) {
-                                if (isDebugEnabled) {
-                                    console.log("prefetch: an empty 403 in place of the challenge page");
-                                }
-                                return prefetchForbidden(event, rtiResponse);
-                            }
-                            // On a request with no body (GET, HEAD), the request is challenged in place (forward to the original requested page).
-                            // On a request with a body (POST, PUT, PATCH, DELETE, OPTIONS), the visitor is redirected to the page they came from (the Referer, same site only) or to the site's home page if there is no usable Referer.
-                            // The body is not kept (this is why we redirect to the Referer): the visitor can resubmit it after solving the challenge.
-                            const afterChallengeRequest = rtiHelperService.isBodylessMethod(cfRequest.method) ? cfRequest : refererAfterChallengeRequest(cfRequest);
-
-                            const challengeResult = await config.challenge(afterChallengeRequest, rtiResponse, (headers) => setHeaders(headers, rtiResponse));
-                            return challengeResult;
-                        }
-                        break;
-                    } catch (e) {
-                        await logChallengeError(event, e);
-                        return cfRequest;
-                    }
-                default:
-                    break;
+            const answered = actionStrategy === ActionStrategy.INTERSTITIAL
+                ? await interstitialStrategy(event, cfRequest, requestURL, rtiResponse, pageLoad, pageLoadHeaders, mark, keptReferer)
+                : await carryOutStrategy(actionStrategy, event, cfRequest, rtiResponse, pageLoadHeaders, keptReferer);
+            if (answered) {
+                return answered.result;
             }
         }
 
-        // action is Action.ALLOW, pass headers
+        // The request is sent on (ALLOW, or nothing answered it above): pass headers
         setHeaders(cfRequest.headers, rtiResponse);
 
         // Known limit, not fixed here: when actionOnSuspicious lets a suspicious request through (a script's fetch of a
@@ -298,6 +303,247 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
 
     return cfRequest;
 };
+
+/**
+ * Answers the request as the strategy says: block page, 404, redirect or CAPTCHA.
+ * `undefined` means no answer: handle sends the request on with the verdict.
+ * `keptReferer`: the original Referer kept in "cookie" mode, for the CAPTCHA.
+ */
+async function carryOutStrategy(strategy: ActionStrategy | null, event: CloudFrontRequestEvent, cfRequest: CloudFrontRequest, rtiResponse: RTIResponse, pageLoadHeaders: PageLoadHeaders, keptReferer: string | undefined): Promise<Answered | undefined> {
+    switch (strategy) {
+        case ActionStrategy.ACCESS_DENIED:
+            return { result: blockPage('403', 'Access Denied', event, rtiResponse) };
+        case ActionStrategy.NOT_FOUND:
+            return { result: blockPage('404', 'Not Found', event, rtiResponse) };
+        case ActionStrategy.REDIRECT:
+            return { result: redirectAnswer(event, rtiResponse) };
+        case ActionStrategy.CAPTCHA:
+            try {
+                if (config.challenge) {
+                    // A visitor who already solved the challenge (valid _cq_se session) is not challenged
+                    // again: forward with the real verdict. Only the CAPTCHA is waived, never a block,
+                    // 404 or redirect. If validateChallenge throws, the catch below fails open.
+                    if (await isValidChallenge(cfRequest, config.debug)) {
+                        if (config.debug) {
+                            console.log("valid challenge session, waiving CAPTCHA");
+                        }
+                        return undefined;
+                    }
+                    // This branch gets a GET page load, a request that a rule or a method's default of
+                    // actionOnSuspicious sends to the CAPTCHA, and a GET or HEAD that RTI wants blocked with
+                    // blockingStrategy: CAPTCHA (see "Which request gets a page" in the README).
+                    // Also after the interstitial, when its decision is CHALLENGE.
+                    // A prefetch (Sec-Purpose or Purpose contains prefetch) gets an empty 403 in place of the
+                    // challenge page: MDN's "Speculation Rules API" says a page answered with a status outside
+                    // 200 to 299 is not prefetched or prerendered, so the browser does not keep this page.
+                    // Nobody ran this in a browser here. The owner's decision of 2026-11-23.
+                    // Known limit, not fixed on purpose (the owner's decision of 2026-11-23): a page that a
+                    // site names in <link rel="prefetch"> is asked for with Sec-Fetch-Dest: empty. Where that
+                    // header reaches this function, it is not a page load and, as shipped, does not get here:
+                    // it is forwarded with the verdict (the JSDoc of RTIStatelessUtils.isPrefetch; README,
+                    // "Known limits", which also says what happens at origin-request without that header).
+                    if (rtiHelperService.isPrefetch(pageLoadHeaders)) {
+                        if (config.debug) {
+                            console.log("prefetch: an empty 403 in place of the challenge page");
+                        }
+                        return { result: prefetchForbidden(event, rtiResponse) };
+                    }
+                    // On a request with no body (GET, HEAD), the request is challenged in place (forward to the original requested page).
+                    // On a request with a body (POST, PUT, PATCH, DELETE, OPTIONS), the visitor is redirected to the page they came from (the Referer, same site only) or to the site's home page if there is no usable Referer.
+                    // The body is not kept (this is why we redirect to the Referer): the visitor can resubmit it after solving the challenge.
+                    const afterChallengeRequest = rtiHelperService.isBodylessMethod(cfRequest.method) ? cfRequest : refererAfterChallengeRequest(cfRequest);
+                    // "cookie" mode: put the kept original Referer on the request for this call only, so the
+                    // CAPTCHA page can carry it. It comes off again below, so the origin does not get it.
+                    const refererForCall = keptReferer !== undefined && afterChallengeRequest === cfRequest;
+                    if (refererForCall) {
+                        cfRequest.headers[ORIGINAL_REFERER_HEADER] = [{ key: ORIGINAL_REFERER_HEADER, value: keptReferer }];
+                    }
+                    try {
+                        // Awaited here, so a rejection is caught below.
+                        const result = await config.challenge(afterChallengeRequest, rtiResponse, (headers) => setHeaders(headers, rtiResponse));
+                        if (refererForCall && isRequestToForward(result)) {
+                            delete result.headers[ORIGINAL_REFERER_HEADER];
+                        }
+                        return { result };
+                    } finally {
+                        if (refererForCall) {
+                            delete cfRequest.headers[ORIGINAL_REFERER_HEADER];
+                        }
+                    }
+                }
+                return undefined;
+            } catch (e) {
+                await logChallengeError(event, e);
+                return { result: cfRequest };
+            }
+        default:
+            return undefined;
+    }
+}
+
+// True when config.challenge returned a request to send on, not a response.
+function isRequestToForward(result: CloudFrontRequestResult): result is CloudFrontRequest {
+    return typeof result === 'object' && result !== null && 'uri' in result && typeof result.headers === 'object' && result.headers !== null;
+}
+
+/**
+ * A page load that RTI wants challenged while the interstitial is on. InterstitialService.decide picks one of:
+ * - forward: send the request on with the verdict.
+ * - show: the interstitial page (a prefetch gets an empty 403 instead).
+ * - act: do onSecondVerdict or onSessionNotFound. CHALLENGE here means the CAPTCHA.
+ * An error is logged, and the request is sent on with the verdict.
+ */
+async function interstitialStrategy(event: CloudFrontRequestEvent, cfRequest: CloudFrontRequest, requestURL: URL, rtiResponse: RTIResponse, pageLoad: boolean, pageLoadHeaders: PageLoadHeaders, mark: ValidMark | undefined, keptReferer: string | undefined): Promise<Answered | undefined> {
+    try {
+        const outcome = interstitialService.decide(interstitialFacts(rtiResponse, pageLoad, mark));
+        switch (outcome.kind) {
+            case "forward":
+                if (config.debug) {
+                    console.log(`interstitial: forward, ${outcome.reason}`);
+                }
+                return undefined;
+            case "act": {
+                // second-verdict:<Action> (RTI has the tag's session) or no-session:<Action>.
+                await sendReloadLine(event, `${outcome.reason}:${Action[outcome.action]}`, mark, pageLoad, pageLoadHeaders, rtiResponse);
+                const strategy = outcome.action === Action.CHALLENGE ? ActionStrategy.CAPTCHA : rtiHelperService.getActionStrategy(outcome.action);
+                return await carryOutStrategy(strategy, event, cfRequest, rtiResponse, pageLoadHeaders, keptReferer);
+            }
+            case "show": {
+                // A prefetch gets an empty 403, with no mark and no log line.
+                if (rtiHelperService.isPrefetch(pageLoadHeaders)) {
+                    if (config.debug) {
+                        console.log("prefetch: an empty 403 in place of the interstitial");
+                    }
+                    return { result: prefetchForbidden(event, rtiResponse) };
+                }
+                // The original Referer for the page to carry: from the request, else the one kept in "cookie" mode.
+                const carriedReferer = cfRequest.headers[ORIGINAL_REFERER_HEADER]?.[0]?.value ?? keptReferer;
+                const page = await interstitialService.page(interstitialRequest(cfRequest, requestURL, pageLoad), rtiResponse.ids.rayId, carriedReferer);
+                const result: CloudFrontResultResponse = {
+                    status: String(page.status),
+                    headers: responseHeaders.fromPlain(page.headers),
+                    body: page.body,
+                };
+                // An error in the log line must not lose the page.
+                try {
+                    await sendOutcomeLine(shownLine("shown", rtiResponse, event));
+                } catch (e) {
+                    await logInterstitialError(event, e);
+                }
+                return { result };
+            }
+        }
+    } catch (e) {
+        await logInterstitialError(event, e);
+        return undefined;
+    }
+}
+
+// MONITORING mode: nobody gets the page. Logs "would-show" when this page load would get it in BLOCKING mode.
+async function logWouldShow(event: CloudFrontRequestEvent, cfRequest: CloudFrontRequest, requestURL: URL, rtiResponse: RTIResponse, pageLoad: boolean, pageLoadHeaders: PageLoadHeaders, mark: ValidMark | undefined): Promise<void> {
+    try {
+        const enforced = rtiHelperService.getEnforcedAction(rtiResponse);
+        if (enforced === Action.CHALLENGE
+            && rtiHelperService.getStrategyForRequest(enforced, cfRequest.method, requestURL.pathname, pageLoad, interstitialService.on).strategy === ActionStrategy.INTERSTITIAL
+            && interstitialService.decide(interstitialFacts(rtiResponse, pageLoad, mark)).kind === "show"
+            && !rtiHelperService.isPrefetch(pageLoadHeaders)) {
+            await sendOutcomeLine(shownLine("would-show", rtiResponse, event));
+        }
+    } catch (e) {
+        await logInterstitialError(event, e);
+    }
+}
+
+// What InterstitialService.decide needs to know about the request.
+function interstitialFacts(rtiResponse: RTIResponse, pageLoad: boolean, mark: ValidMark | undefined): InterstitialFacts {
+    return {
+        // Good bots (Google, Bing) are not checked here: RTI should give them a benign verdict. If it does not, fix
+        // that in the policy screen of the CHEQ console.
+        pageLoad,
+        sessionFound: rtiResponse.metadata?.sessionFound ?? null,
+        validMark: mark !== undefined,
+    };
+}
+
+/**
+ * The request's valid mark (_cq_it), or `undefined`. In "header" mode it also puts the mark's original Referer on
+ * the request as x-cheq-original-referer, for RTI and the origin. An error is logged and counts as no mark.
+ */
+async function readMark(event: CloudFrontRequestEvent, cfRequest: CloudFrontRequest, requestURL: URL, pageLoad: boolean): Promise<ValidMark | undefined> {
+    try {
+        const mark = await interstitialService.readMark(interstitialRequest(cfRequest, requestURL, pageLoad));
+        if (mark?.referer !== undefined && interstitialService.settings!.originalRefererVia === "header" && !cfRequest.headers[ORIGINAL_REFERER_HEADER]) {
+            cfRequest.headers[ORIGINAL_REFERER_HEADER] = [{ key: ORIGINAL_REFERER_HEADER, value: mark.referer }];
+        }
+        return mark;
+    } catch (e) {
+        await logInterstitialError(event, e);
+        return undefined;
+    }
+}
+
+// The reload line is only for BLOCKING mode, a page load, a mark for this page, and not a prefetch.
+function getsReloadLine(mark: ValidMark, pageLoad: boolean, pageLoadHeaders: PageLoadHeaders): boolean {
+    return config.mode === Mode.BLOCKING && pageLoad && mark.forThisPage && !rtiHelperService.isPrefetch(pageLoadHeaders);
+}
+
+// Sends the reload line if the request gets one. An error here is logged and changes nothing else.
+async function sendReloadLine(event: CloudFrontRequestEvent, outcome: string, mark: ValidMark | undefined, pageLoad: boolean, pageLoadHeaders: PageLoadHeaders, rtiResponse: RTIResponse): Promise<void> {
+    try {
+        if (mark !== undefined && getsReloadLine(mark, pageLoad, pageLoadHeaders)) {
+            await sendOutcomeLine(reloadLine(outcome, mark, rtiResponse, event));
+        }
+    } catch (e) {
+        await logInterstitialError(event, e);
+    }
+}
+
+// The reload line for `outcome`. The first ray id comes from the mark, so it can be joined to the shown line.
+function reloadLine(outcome: string, mark: ValidMark, rtiResponse: RTIResponse, event: CloudFrontRequestEvent): string {
+    return `interstitial: ${outcome}, firstRayId=${mark.firstRayId}, rayId=${rtiResponse.ids.rayId}, verdict=${rtiResponse.decision.verdict}, reasons=${reasons(rtiResponse)}, sessionFound=${rtiResponse.metadata?.sessionFound ?? null}, request=${getCfRequestId(event)}`;
+}
+
+// The request as InterstitialService needs it.
+function interstitialRequest(cfRequest: CloudFrontRequest, requestURL: URL, pageLoad: boolean): InterstitialRequest {
+    return {
+        url: requestURL.href,
+        // Several Cookie headers are joined with "; ", as for RTI's payload.
+        cookie: cfRequest.headers["cookie"]?.map((kv) => kv.value).join('; ') ?? "",
+        referer: cfRequest.headers["referer"]?.[0]?.value ?? null,
+        bindingKey: markSigning.bindingKey(interstitialService.settings!.binding, cfRequest),
+        pageLoad,
+    };
+}
+
+// The line for a page load that gets the interstitial ("shown"), or would get it in MONITORING mode ("would-show").
+function shownLine(kind: "shown" | "would-show", rtiResponse: RTIResponse, event: CloudFrontRequestEvent): string {
+    return `interstitial: ${kind}, rayId=${rtiResponse.ids.rayId}, verdict=${rtiResponse.decision.verdict}, reasons=${reasons(rtiResponse)}, request=${getCfRequestId(event)}`;
+}
+
+// RTI's reason codes for an outcome line, joined with ",". "" when RTI gives none.
+function reasons(rtiResponse: RTIResponse): string {
+    return rtiResponse.cheqDetection?.reasons?.join(",") ?? "";
+}
+
+// Sends one interstitial log line: to the RTI logger (unless logOutcomes is false), and to the console in debug
+// mode. We wait for the logger, because a Lambda cannot log after it answered.
+async function sendOutcomeLine(line: string): Promise<void> {
+    if (config.debug) {
+        console.log(line);
+    }
+    if (interstitialService.settings!.logOutcomes) {
+        await logger.info(line);
+    }
+}
+
+// Logs an error of the interstitial's code for the request, like logChallengeError.
+async function logInterstitialError(event: CloudFrontRequestEvent, e: unknown) {
+    const cfRequestId = getCfRequestId(event);
+    console.error(`Interstitial error handling request '${cfRequestId}':`, e);
+    if (config.logErrors !== false) {
+        await logger.error(`Interstitial error handling request '${cfRequestId}': ${rtiHelperService.errorMessage(e)}`);
+    }
+}
 
 // A reply goes to config.challenge in BLOCKING mode only: MONITORING never changes a response. config.isChallengeResponse
 // is customer code: only a synchronous `true` counts (an async detector's Promise is no reply), and if it throws, the
@@ -449,8 +695,22 @@ function restoreOriginalReferer(request: CloudFrontRequest): void {
     }
 }
 
-// The answer to a prefetch in place of the challenge page: a 403 with no body, and the headers of our redirect without
-// Location (the request ids, and no caching).
+// Our redirect: a 302 to config.redirectLocation, with the request ids, never cached.
+function redirectAnswer(event: CloudFrontRequestEvent, rtiResponse: RTIResponse): CloudFrontResultResponse {
+    return {
+        status: '302',
+        headers: {
+            'x-cheq-cdn-request-id': [{ key: 'x-cheq-cdn-request-id', value: getCfRequestId(event) }],
+            'x-cheq-id': [{ key: 'x-cheq-id', value: rtiResponse.ids.rayId }],
+            'x-cheq-page-view-id': [{ key: 'x-cheq-page-view-id', value: rtiResponse.ids.pageViewId ?? '' }],
+            location: [{ key: 'location', value: config.redirectLocation || "https://www.cheq.ai/" }],
+            ...responseHeaders.noStore(),
+        },
+    };
+}
+
+// The answer to a prefetch in place of the challenge page or the interstitial: a 403 with no body, and the
+// headers of our redirect without Location (the request ids, and no caching).
 function prefetchForbidden(event: CloudFrontRequestEvent, rtiResponse: RTIResponse): CloudFrontResultResponse {
     return {
         status: '403',

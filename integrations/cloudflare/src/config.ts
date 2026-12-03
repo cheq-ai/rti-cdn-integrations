@@ -240,7 +240,7 @@ export const config: CloudflareConfig = {
 
     // Every setting below is explained in full in the README ("Interstitial", "Settings"); hover a setting's name for
     // a summary.
-    // The passive interstitial, Cloudflare only for now (see "Interstitial" in the README): a page load that RTI wants
+    // The passive interstitial (see "Interstitial" in the README): a page load that RTI wants
     // challenged first gets a short CHEQ page, which runs your CHEQ tag and reloads; RTI then decides again with the
     // tag's data. Off until tag is set: paste the whole tag line from the CHEQ console. The tag needs its option ck4
     // (read in CHEQ's tag code on 2026-11-17, see the README).

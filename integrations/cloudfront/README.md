@@ -23,6 +23,7 @@
 - [Action Decision Logic](#action-decision-logic)
 - [SAM Template Resources](#sam-template-resources)
 - [Origin Request Policies](#origin-request-policies)
+- [Interstitial](#interstitial)
 - [Turnstile CAPTCHA Integration](#turnstile-captcha-integration)
 - [Build, Test & Deploy](#build-test--deploy)
 - [Monitoring & Debugging](#monitoring--debugging)
@@ -134,10 +135,16 @@ integrations/cloudfront/
 │   ├── origin-request.ts              # Lambda@Edge entry point for origin-request trigger
 │   ├── viewer-request.ts              # Lambda@Edge entry point for viewer-request trigger
 │   ├── request-helper.ts              # Shared RTI processing logic (both lambdas call this)
+│   ├── signing.ts                     # HMAC and client binding for the interstitial's mark cookie
+│   ├── pause.ts                       # The wait before the interstitial's second RTI call
+│   ├── response-headers.ts            # Headers of the answers the Lambda sends itself (no-store, HTML)
 │   ├── turnstile-challenge-example.ts # Reference CAPTCHA challenge implementation (Cloudflare Turnstile)
 │   ├── request-helper.spec.ts         # Unit tests for the handler (+ the shared behavioral suite)
 │   ├── request-helper.integration.spec.ts # Shared integration suite + challenge replies, with the real decision logic
-│   ├── request-helper.startup.spec.ts # What request-helper logs at load (missing isChallengeResponse)
+│   ├── request-helper.startup.spec.ts # What request-helper logs at load ([config], [challenge], [interstitial])
+│   ├── request-helper.interstitial.spec.ts # The interstitial: page, mark, reload, log lines, both triggers
+│   ├── signing.spec.ts                # Unit tests for signing.ts and the plain-header helper
+│   ├── pause.spec.ts                  # Unit tests for pause.ts
 │   ├── turnstile-challenge-example.spec.ts # Challenge page, reply detection, siteverify, session signing and validation
 │   ├── config.spec.ts                 # The shipped config.ts: defaults and Turnstile wiring
 │   └── validate-config.spec.ts        # Sanity-check that config.ts passes validation
@@ -160,11 +167,13 @@ integrations/cloudfront/
 integrations/core/                     # Shared library (bundled by esbuild at build time)
 ├── helpers/
 │   ├── block-page-helpers.ts          # Generates default HTML block pages (403/404)
-│   └── block-page-helpers.spec.ts     # Unit tests for block page generation
+│   ├── block-page-helpers.spec.ts     # Unit tests for block page generation
+│   └── interstitial-page-helpers.ts   # The interstitial page and its script
 ├── models/
 │   ├── config.interface.ts            # Base Config interface (all options)
 │   ├── action.model.ts                # Action enum: ALLOW, CHALLENGE, BLOCK, REDIRECT
-│   ├── action-strategy.model.ts       # ActionStrategy enum: ACCESS_DENIED, NOT_FOUND, REDIRECT, CAPTCHA
+│   ├── action-strategy.model.ts       # ActionStrategy enum: ACCESS_DENIED, NOT_FOUND, REDIRECT, CAPTCHA, INTERSTITIAL
+│   ├── interstitial.model.ts          # config.interstitial and the types of the interstitial's decision
 │   ├── mode.model.ts                  # Mode enum: MONITORING, BLOCKING
 │   ├── event-type.model.ts            # EventType enum: PAGE_LOAD, PURCHASE, SEARCH, etc.
 │   ├── headers-map.model.ts           # Type for the flattened header name→value map
@@ -185,6 +194,7 @@ integrations/core/                     # Shared library (bundled by esbuild at b
 │   ├── rti.service.spec.ts            # Unit tests for RTI service
 │   ├── rti-helper.service.ts          # Action/strategy decision logic, challenge-reply strategy check, safe error messages
 │   ├── rti-helper.service.spec.ts     # Unit tests for helper service
+│   ├── interstitial.service.ts        # The interstitial: settings, decision, page and mark (shared with Cloudflare)
 │   ├── rti-logger.service.base.ts     # Shared payload and error handling for the RTI loggers
 │   ├── rti-logger.service.base.spec.ts # Unit tests for the shared logger logic
 │   ├── rti-https-logger.service.ts    # node:http/https logger with a timeout (used by CloudFront)
@@ -331,7 +341,7 @@ The preferable way is to do it via **Defend → Policy Management** where most o
 | `challengeReasons` | `number[]` | `undefined` | Reason codes that trigger CHALLENGE. |
 | `redirectTTCodes` | `number[]` | `undefined` | Threat-type codes that trigger a REDIRECT action. |
 | `redirectReasons` | `number[]` | `undefined` | Reason codes that trigger REDIRECT. **Must** be paired with `redirectLocation`: `npm test` fails when `redirectReasons` has a code and `redirectLocation` is not set. |
-| `redirectLocation` | `string` | `'https://www.cheq.ai/'` | URL to redirect to when a REDIRECT action is triggered. Set it when a setting can redirect: a code in `redirectReasons` or `redirectTTCodes`, `REDIRECT` as `blockingStrategy` or `challengingStrategy`, or `Action.REDIRECT` in `actionOnSuspicious`. The config check of `npm test` (`src/validate-config.spec.ts`) fails when such a setting has no `redirectLocation` (left out or `''`), and when `redirectLocation` is set while `redirectReasons` is left out and no other setting can redirect. The check reads the settings as written: `mode` does not matter, and `Action.REDIRECT` in an `interstitial` block counts too, although this Lambda does not read that block. The Lambda does not run this check: without `redirectLocation`, a REDIRECT goes to `https://www.cheq.ai/`. |
+| `redirectLocation` | `string` | `'https://www.cheq.ai/'` | URL to redirect to when a REDIRECT action is triggered. Set it when a setting can redirect: a code in `redirectReasons` or `redirectTTCodes`, `REDIRECT` as `blockingStrategy` or `challengingStrategy`, or `Action.REDIRECT` in `actionOnSuspicious` or in the interstitial's `onSecondVerdict` / `onSessionNotFound`. The config check of `npm test` (`src/validate-config.spec.ts`) fails when such a setting has no `redirectLocation` (left out or `''`), and when `redirectLocation` is set while `redirectReasons` is left out and no other setting can redirect. The check reads the settings as written: `mode` does not matter, and `Action.REDIRECT` in an `interstitial` block counts too, although this Lambda does not read that block. The Lambda does not run this check: without `redirectLocation`, a REDIRECT goes to `https://www.cheq.ai/`. |
 
 **Evaluation priority (first match wins, only in `Mode.BLOCKING`):**
 
@@ -351,7 +361,7 @@ These control *how* a BLOCK or CHALLENGE is executed.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `blockingStrategy` | `ActionStrategy` | `ActionStrategy.ACCESS_DENIED` | How to respond to a BLOCK decision. `ACCESS_DENIED` = HTTP 403. `NOT_FOUND` = HTTP 404. `REDIRECT` = HTTP 302 to `redirectLocation`. `CAPTCHA` = invoke the `challenge` function. |
-| `challengingStrategy` | `ActionStrategy` | `ActionStrategy.CAPTCHA` | How to respond to a CHALLENGE decision. Same options as `blockingStrategy`. |
+| `challengingStrategy` | `ActionStrategy` | `ActionStrategy.CAPTCHA` | How to respond to a CHALLENGE decision. Same options as `blockingStrategy`. Not used for a `GET` page load while the [interstitial](#interstitial) is on. |
 
 ### Path Filtering
 
@@ -380,6 +390,12 @@ This one seems less important for rti v4 and kept in case it will be needed.
 | `isChallengeResponse` | `(request: CloudFrontRequest) => boolean` | `undefined` | Recognizes the reply to the challenge page; in `BLOCKING` mode such a reply always goes to `challenge` (see [The reply to the challenge page](#the-reply-to-the-challenge-page)). The Turnstile example looks for `cf-turnstile-response` in the query. Only a synchronous `true` counts: any other value, a `Promise` included, means no reply. If it throws, the request is handled as no reply and the error is logged. Not set while `challenge` is: replies are not recognized, and a warning is logged once per cold start. Not called in `MONITORING` mode, without `challenge`, or when the request is blocked, 404'd or redirected anyway. |
 | `keepHeadersNames` | `string[]` | — | **Required** (pass `[]` to send all headers). When non-empty, only these header names are sent to RTI, on both triggers. Useful for reducing payload size when only certain headers are relevant. On origin-request, the origin request policy also limits which headers exist in the first place. |
 
+### Interstitial
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `interstitial` | `InterstitialSettings` | off without the block | The passive interstitial: a `GET` page load that RTI wants challenged first gets a short CHEQ page that runs your CHEQ tag and reloads, and RTI decides again with the tag's data. Ships as `enabled: true` with `tag: "REPLACE_ME"`, which is off until the tag line is pasted. Every setting: [Interstitial](#interstitial). |
+
 ### Network & Endpoints
 
 | Field | Type | Default | Description |
@@ -402,6 +418,7 @@ This one seems less important for rti v4 and kept in case it will be needed.
 // Replaces the `turnstileConfig` block and the `config` object in src/config.ts. All imports are shown for
 // completeness: src/config.ts already has Mode and createTurnstileChallenge, so add only ActionStrategy and EventType.
 import { Mode } from '../../core/models/mode.model';
+import { Action } from '../../core/models/action.model'; // already in src/config.ts
 import { ActionStrategy } from '../../core/models/action-strategy.model';
 import { EventType } from '../../core/models/event-type.model';
 import { createTurnstileChallenge } from './turnstile-challenge-example';
@@ -505,6 +522,14 @@ export const config: CloudfrontConfig = {
   //   'cloudfront-viewer-header-count',
   // ],
 
+  // --- Interstitial (see "Interstitial"): off until `tag` holds your tag line ---
+  interstitial: {
+    enabled: true,
+    tag: '<script async src="https://…/i/YOUR_TAG_HASH.js" data-ch="…" class="ct_clicktrue_…" data-jsonp="…"></script>',
+    onSecondVerdict: Action.ALLOW,   // suspicious again, RTI has the tag's session
+    onSessionNotFound: Action.ALLOW, // suspicious again, a valid mark, no tag session
+  },
+
   // --- Network ---
   timeout: 2000, // lower values make cold starts time out, see Memory, CPU and Cold Starts
   // rtiServiceURI: undefined,  // uses production default
@@ -543,6 +568,9 @@ CloudFront Event
        ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │ 3. BUILD RTI PAYLOAD                                             │
+│    - Interstitial on: read the mark cookie (_cq_it) first.       │
+│      A valid one for this page adds customId3, and in "header"   │
+│      mode x-cheq-original-referer                                │
 │    - URL: constructed from host header + uri + querystring       │
 │    - Headers: all headers, or filtered by keepHeadersNames       │
 │    - Cookies: _cq_duid, _cq_pvid extracted (v4.0+);              │
@@ -571,9 +599,11 @@ CloudFront Event
 │ 6. DETERMINE ACTION                                              │
 │    getAction(rtiResponse) → ALLOW | BLOCK | CHALLENGE | REDIRECT │
 │    In MONITORING mode: always returns ALLOW                      │
+│    (interstitial on: a "would-show" line for a page load that    │
+│     would get the page in BLOCKING mode)                         │
 └─────────────────────────────────────────────────────────────────┘
        │
-       ├─── BLOCKING + config.challenge, no strategy (ALLOW) or CAPTCHA (isChallengeReplyAllowed),
+       ├─── BLOCKING + config.challenge, no strategy (ALLOW), CAPTCHA or INTERSTITIAL (isChallengeReplyAllowed),
        │    and config.isChallengeResponse(req) === true (a throw counts as false, logged)
        │                  config.challenge(req, resp) → verify token, 302 to original_url
        │                  (before the session waiver; on error: fail-open)
@@ -585,9 +615,16 @@ CloudFront Event
        └─── BLOCK / CHALLENGE / REDIRECT
                     │
                     ▼
-         getStrategyForRequest(action, method, path, pageLoad)
+         getStrategyForRequest(action, method, path, pageLoad, interstitialOn)
          (see "Which request gets a page"; no strategy, e.g. a CHALLENGE
           that is not a page load → as ALLOW: header with the real verdict)
+         INTERSTITIAL (a GET page load, interstitial on, see "Interstitial"):
+           the reload, with the tag's cookie but no tag session yet → ask RTI again, up to 3 × 700 ms
+           RTI has the tag's session → onSecondVerdict
+           else a valid mark         → onSessionNotFound
+           else a prefetch           → empty 403 (no body)
+           else                      → the interstitial page
+           (ALLOW → as ALLOW; BLOCK / REDIRECT / CHALLENGE → the strategies below)
                     │
             ┌───────┼────────────────┬────────────────┐
             │       │                │                │
@@ -665,7 +702,7 @@ The first matching condition wins (BLOCK is evaluated before CHALLENGE, which is
 
 ### Block Page Response
 
-For `ACCESS_DENIED` (403) and `NOT_FOUND` (404), the response body is a white HTML page generated by `generateDefaultBlockPage()` in core. It has the look of the interstitial page of the Cloudflare integration. From top to bottom:
+For `ACCESS_DENIED` (403) and `NOT_FOUND` (404), the response body is a white HTML page generated by `generateDefaultBlockPage()` in core. It has the look of the [interstitial](#interstitial) page. From top to bottom:
 
 - CHEQ's logo: the pink CHEQ wordmark, inline in the page
 - the status number (`403` or `404`) and the title ("Access Denied" or "Not Found"). The page's `<title>` holds both, for example `403 Access Denied`
@@ -837,6 +874,372 @@ The `keepHeadersNames` config option provides a second layer of filtering — it
 
 ---
 
+## Interstitial
+
+While the interstitial is on, a page load that RTI wants challenged first gets a short CHEQ page. The page runs your
+CHEQ tag and reloads by itself, and RTI then decides a second time, with the tag's data. Without the interstitial, the
+tag's data reaches RTI only with the visitor's next request, so a bot that loads one page and leaves is judged without
+that data.
+
+It is the same feature as in the Cloudflare integration. The decision, the page and its cookie come from the shared
+core (`core/services/interstitial.service.ts`), so both CDNs decide the same way. This section says how it works and
+what is different on CloudFront. The [Cloudflare README](../cloudflare/README.md#interstitial) explains each setting,
+the tag line and the mark cookie in more detail.
+
+The shipped `config.ts` has the `interstitial` block with `enabled: true` and `tag: "REPLACE_ME"`. So the interstitial
+stays off, with one warning at cold start, until you paste your tag line (see [The tag line](#the-tag-line)).
+`enabled: false` is "Standard mode": a challenge gets the CAPTCHA (if it is set up), as before. A `config.ts` without
+the block (one written before this version) behaves as before, with no warning.
+
+**How it was tested.** Unit tests cover the flow on both triggers (`src/request-helper.interstitial.spec.ts`). The
+built Lambda ran locally in headless Chromium, behind a small stand-in for CloudFront, RTI and the tag, on both entry
+points (2026-12-02). On 2026-12-03 it ran at viewer-request on a dev distribution with a real tag and the production
+RTI, in Chrome: the page, the tag, the mark, the reload, `customId3` and the original Referer worked. That run forced
+the challenge with `challengeTTCodes`, so no real suspicious verdict was seen, and it showed the early reload (see
+[A reload before RTI knows the session](#a-reload-before-rti-knows-the-session)). The origin-request trigger ran on
+the same distribution.
+
+### How it works
+
+```
+request 1   GET /sofas?gclid=abc             no tag cookies yet
+            RTI call 1: suspicious
+            a GET page load, no mark  ->  the interstitial page, at the same URL (403)
+
+browser     the page adds your CHEQ tag, and the tag writes its cookies (_cq_pvid among them)
+            the page's script waits for a new _cq_pvid value, writes the mark cookie _cq_it, and reloads
+
+request 2   GET /sofas?gclid=abc             the tag's cookies and the mark
+            the Lambda checks the mark ("header" mode: it sets x-cheq-original-referer
+            when the reload's own Referer is missing or is the page itself)
+            RTI call 2, now with the tag's data, and customId3: interstitial:<ray id of call 1>
+            (no tag session yet, but the tag's cookie is there: ask RTI again, up to 3 times, 700 ms apart)
+              benign                                    -> the origin
+              malicious                                 -> the blockingStrategy answer (the block page by default)
+              suspicious, RTI found the tag's session   -> onSecondVerdict (Action.ALLOW by default)
+              suspicious, no tag session, a valid mark  -> onSessionNotFound (Action.ALLOW by default)
+```
+
+The reload keeps the URL, its query and its `#fragment`, so the visitor lands on the page they asked for.
+
+A page load gets the interstitial when all of these hold:
+
+1. The mode is `BLOCKING`, and the interstitial is on: `enabled` is `true` and the tag line can be read.
+2. RTI says challenge: a suspicious verdict, or a match in `challengeTTCodes` or `challengeReasons`. A block verdict is
+   checked first, and is handled as before.
+3. The request is a `GET` page load (see [Which request gets a page](#which-request-gets-a-page)), and no rule of
+   `actionOnSuspicious` that covers it says otherwise. A rule's `Action.CHALLENGE` for it means the interstitial too.
+4. RTI has not found the tag's session: `metadata.sessionFound` is not `true`. A visitor whose session RTI has gets
+   `onSecondVerdict` at once, with no page: on the reload, or when the tag ran on an earlier page.
+5. The request has no valid mark (see [The mark cookie](#the-mark-cookie)). A request with one gets
+   `onSessionNotFound`.
+
+Two more cases: a prefetch of the page (`Sec-Purpose` or `Purpose` contains `prefetch`) gets an empty 403 in its place,
+as in place of the CAPTCHA page. A reply to the CAPTCHA page that `isChallengeResponse` recognizes goes to
+`config.challenge` first.
+
+**With the defaults, the visitor gets the site after the reload** unless RTI's second answer is a block: both
+`onSecondVerdict` and `onSessionNotFound` are `Action.ALLOW`, which forwards the request with `x-cheq-rti-result`. To
+stop such page loads, set them (see [The interstitial and the CAPTCHA](#the-interstitial-and-the-captcha)).
+
+**The Lambda does not check for good bots.** A declared good bot (a crawler such as Google's or Bing's) is expected to
+get a benign verdict from RTI, and so no interstitial. If your policy makes such a crawler suspicious, it gets the
+interstitial like any visitor, and a crawler that runs no JavaScript cannot pass it. The fix is in the policy screen of
+the CHEQ console, or in `challengeReasons` / `challengeTTCodes` when a code there matches the crawler.
+
+**The page** is our own HTML, answered at the URL the visitor asked for, with the status `statusCode` (403 by default)
+and the headers `Content-Type: text/html;charset=UTF-8`, `Cache-Control: no-store, no-cache, must-revalidate` and
+`X-Robots-Tag: noindex`. It is white, and shows the logo, a turning ring, the headline ("Checking your browser"), the
+message, `Ray ID:` with the ray id of RTI call 1, and "Protected by Cheq.ai". The [block page](#block-page-response)
+has the same look. With its headers it is about 8 KB, far below the 40 KB that a viewer-request function may answer
+with. Its one script adds your tag, waits for a new `_cq_pvid` cookie (or for the tag to fail, or for `maxWaitMs`),
+writes the mark and reloads. If the mark is already there, it stops and shows "We could not check your browser." with a
+**Try again** button, so it cannot loop. With cookies blocked or JavaScript off, it says so and does not reload.
+
+### Settings
+
+`config.interstitial` in [`src/config.ts`](src/config.ts). Without the block the interstitial is off. While it is on,
+a wrong value of a setting other than `enabled` and `tag` gets a warning and its default, and the interstitial stays
+on.
+
+| Setting | What it is | Default | Allowed |
+|---|---|---|---|
+| `enabled` | Turns the interstitial on | none (`true` in the shipped `config.ts`) | `true` or `false`. Anything else: off, with a warning |
+| `tag` | Your tag line, see [The tag line](#the-tag-line) | none (`"REPLACE_ME"` as shipped) | one `<script …></script>` line. Not set or not readable: off, with a warning |
+| `onSecondVerdict` | What a `GET` page load gets when RTI wants it challenged and has found the tag's session | `Action.ALLOW` | `Action.ALLOW`, `Action.BLOCK`, `Action.REDIRECT` or `Action.CHALLENGE` |
+| `onSessionNotFound` | What a `GET` page load with a valid mark gets when RTI wants it challenged and has no tag session | `Action.ALLOW` | the same four |
+| `maxWaitMs` | How long the page waits for the tag before it reloads anyway, in milliseconds | `5000` | a whole number from 1000 to 30000 |
+| `statusCode` | The HTTP status of the page | `403` | `200`, or a whole number from 400 to 599. On origin-request, read [The interstitial on origin-request](#the-interstitial-on-origin-request) |
+| `originalRefererVia` | How the original Referer is delivered after the reload | `"header"` | `"header"` (`x-cheq-original-referer`) or `"cookie"` (`_cq_ref`) |
+| `binding` | Which client a mark belongs to | `{ ip: "exact", userAgent: true }` | `ip`: `"exact"` or `"none"`, `userAgent`: `true` or `false`. The IP is `request.clientIp`, as for the CAPTCHA's [session binding](#session-binding) |
+| `logoUrl` | The logo on the page | The CHEQ wordmark, inline | an `https://` URL of at most 200 characters |
+| `headline` | The page's headline and `<title>` | `"Checking your browser"` | text of 1 to 60 characters |
+| `message` | The text under the headline | `"This usually takes about a second."` | text of 1 to 160 characters |
+| `lang` | The page's language | `"en"` | a language tag such as `"en"` or `"en-US"` |
+| `logOutcomes` | One line per interstitial decision to the RTI logger, see [Monitoring and logs](#monitoring-and-logs) | `true` | `true` or `false` |
+
+`Action.CHALLENGE` in `onSecondVerdict` or `onSessionNotFound` is the CAPTCHA. `Action.REDIRECT` there sends the
+visitor to `redirectLocation`: set `redirectLocation` too, or the config check of `npm test` fails.
+
+**`challengingStrategy` is not used for page loads while the interstitial is on.** Only a `GET` page load can get the
+interstitial. Every other request (a `POST`, a `HEAD`, a script's `fetch`) gets the answer it gets with the
+interstitial off, `challengingStrategy` included.
+
+**Cold start.** The Lambda logs one warning per problem, as
+`[interstitial] <problem> (see "Interstitial" in the README)`, after the `[config]` and `[challenge]` warnings. For
+example:
+
+- `interstitial.tag is not set, the interstitial is off: paste the tag line from the CHEQ console` (as shipped)
+- `interstitial.tag cannot be read (<why>), the interstitial is off`
+- `interstitial.enabled: <value> is not true or false, the interstitial is off`
+- `interstitial.maxWaitMs: 10 is not a whole number from 1000 to 30000, using 5000`
+- `interstitial.tag: the hash in its src is not tagHash, check that the tag line and tagHash belong to the same tag`
+- `challengingStrategy is set but not used for page loads while the interstitial is on`
+
+### The tag line
+
+Paste the tag line of your tag snippet in the CHEQ console into `tag`, as one string: the whole
+`<script …></script>` line. Put it in single quotes, because the line holds double quotes:
+
+```ts
+tag: '<script async src="https://…/i/<tagHash>.js" data-ch="…" class="ct_clicktrue_…" data-jsonp="…"></script>',
+```
+
+The Lambda reads the line once, at cold start, and never writes it into the page as text: the page's script builds the
+`<script>` element itself and sets the line's attributes on it one by one. `async`, `defer` and every `on…` attribute
+are left out. A line that is not one `<script>` element, has text between its tags, a `src` that is not `https://`, no
+`class`, an unsafe attribute, or more than 800 characters turns the interstitial off, with a warning that says why.
+
+- **Your tag needs its option `ck4`.** The tag writes `_cq_pvid` only with `ck4`, and the page waits for a new
+  `_cq_pvid`. Without it each interstitial waits the whole `maxWaitMs`, RTI finds no tag session on the reload, and
+  `onSessionNotFound` decides. Open the `src` of your tag line and look for `"ck4":1`.
+- **On a test host such as `*.cloudfront.net` the tag also needs its option `apd`.** The tag writes its cookies for
+  the site's main domain, and a browser refuses a cookie for a public suffix such as `cloudfront.net` (the Cloudflare
+  README says that Chrome did, checked on 2026-11-18). `apd` makes the tag write them for the host only.
+- **`tagHash`.** The hash in the line's `src` (`…/i/<hash>.js`) should be your `tagHash`. When it is not, the Lambda
+  warns at cold start, and the interstitial stays on.
+
+### A reload before RTI knows the session
+
+The page reloads as soon as the tag has written its cookie, about a second after the page was served. RTI can need
+longer than that to learn the tag's new session. On the dev distribution (2026-12-03, four runs from one place) RTI
+answered `sessionFound: false` on every reload, 0.7 to 1.1 seconds after the page, and `true` for a request 4.6
+seconds after it. Without help, such a reload gets `onSessionNotFound`, and the tag's data is not used.
+
+So the Lambda asks RTI again. When all of these hold, it waits 700 ms and calls RTI once more with the same payload,
+up to 3 times, and stops at the first answer with a session. It decides on the last answer it got:
+
+1. The request would get the interstitial's decision: a `GET` page load that RTI wants challenged.
+2. It has a valid mark for this page (the reload of the page).
+3. It has the tag's `_cq_pvid` cookie, so the tag ran. A visitor whose tag was blocked is not kept waiting.
+4. RTI found no tag session (`sessionFound` is not `true`).
+
+What to know:
+
+- **It stops early** when RTI has the session, when RTI's verdict changes (benign or a block), when a call fails, or
+  when a call gets no answer in time. A failure is logged as an interstitial error. Without a usable extra answer the
+  first answer decides. If RTI has no session after the third try, `onSessionNotFound` decides.
+- **The time is capped.** The first RTI call, the waits and the extra calls together get 3.5 seconds. A try that would
+  not fit is skipped, so the function stays inside the 5 seconds of a viewer-request trigger. With a fast RTI the three
+  tries add up to about 2.5 seconds.
+- **The visitor waits** up to that long on the reload (a white tab, the page is gone by then). Most wait 700 ms.
+- **RTI gets up to four calls** for that request, all with the same `customId3`. The log line and `x-cheq-rti-result`
+  carry the ray id of the last one.
+- **Measured** on the dev distribution (2026-12-03, one place, viewer-request, fresh cookies each run). With three
+  tries of 700 ms, RTI had the session in 20 of 20 runs: at the first call in 1, at try 1 in 8, at try 2 in 9, at
+  try 3 in 2. Before that, with one extra call after 1 second, it still had none in 5 of 25 runs.
+- The numbers are `waitMs`, `tries` and `deadlineMs` of `SessionRetryService` in
+  [`core/services/session-retry.service.ts`](../core/services/session-retry.service.ts).
+
+### The interstitial and the CAPTCHA
+
+"CAPTCHA on" means that `config.challenge` is set: with the shipped Turnstile example, once its three secrets are
+filled in. The tables are for `BLOCKING` mode and a `GET` page load that RTI wants challenged, from a visitor for whom
+RTI has no tag session yet.
+
+| Interstitial | CAPTCHA | The first page the visitor gets |
+|---|---|---|
+| off | off | None. The request goes to the origin with `x-cheq-rti-result`. |
+| off | on | The CAPTCHA, as before. |
+| on | off | The interstitial. |
+| on | on | The interstitial. |
+
+After the interstitial the page reloads, and RTI answers a second time:
+
+| RTI's second answer | What happens |
+|---|---|
+| Benign | The origin. |
+| Malicious | The `blockingStrategy` answer: the block page by default. |
+| Suspicious again, and RTI found the tag's session (`sessionFound: true`) | The setting `onSecondVerdict`. |
+| Suspicious again, and RTI found no tag session | The setting `onSessionNotFound`. |
+
+Both settings take the same four values:
+
+| Value | What the visitor gets |
+|---|---|
+| `Action.ALLOW` (default) | The origin, with `x-cheq-rti-result`. |
+| `Action.BLOCK` | The `blockingStrategy` answer: the block page by default. |
+| `Action.REDIRECT` | A 302 to `redirectLocation`. |
+| `Action.CHALLENGE` | The CAPTCHA when it is on, whatever `challengingStrategy` says. As for any CAPTCHA, a valid session (`validateChallenge`; `_cq_se` with the Turnstile example) waives it, and a prefetch gets the empty 403. When the CAPTCHA is off: the origin, with `x-cheq-rti-result`. |
+
+So a visitor sees both pages only when the CAPTCHA is on and the reload gets it: one of the two settings is
+`Action.CHALLENGE`, or the reload gets a block with `blockingStrategy: CAPTCHA`. In `MONITORING` mode no page is shown
+in any row, and the Lambda logs what it would have shown.
+
+### The mark cookie
+
+```
+_cq_it=<setup id>|<expiresAt>.<signature>|<ray id of RTI call 1>|<page tag>|<original Referer>
+    ; Max-Age=60; Path=/; SameSite=Lax; Secure; Domain=<the site's main domain, when the browser accepts it>
+```
+
+The page's script writes it right before the reload, and the reload brings it. It says that the page ran, so a visitor
+whose tag did not run gets `onSessionNotFound` and not the page again. And it carries where the visitor came from
+before the page.
+
+- **Signed.** HMAC-SHA256 over the expiry, the ray id, the page tag, the Referer and the client binding. The key is
+  made from your `apiKey`, so there is no new secret to set, and a new `apiKey` ends every open mark. The Cloudflare
+  Worker signs the same way.
+- **Bound to the client** (`binding`): the IP (`request.clientIp`) and the User-Agent. The mark holds neither. A
+  request from another IP or with another User-Agent has no valid mark. For visitors whose IP changes between the page
+  and the reload (a VPN, iCloud Private Relay), set `binding: { ip: "none", userAgent: true }`.
+- **60 seconds.** The browser keeps it 60 seconds. The Lambda accepts it until `maxWaitMs` plus 70 seconds after the
+  page was served.
+- **Counts on every page of the site** for those 60 seconds, so a redirect of the reload (a trailing slash, a locale)
+  does not show a second interstitial. `customId3` and the mark's Referer stay on the mark's own path.
+- **Why a cookie that the page's script writes:** a `Set-Cookie` on our page would hand the mark to any client that
+  keeps cookies, also to one that does not run the page.
+- **Checked on every request** while the interstitial is on, after the ignored paths and before RTI is called. A
+  missing, expired, forged or foreign mark is ignored without a log line.
+
+### The original Referer after the interstitial
+
+Our page starts the reload, so in Chrome the reload's own `Referer` is the page itself. The mark carries the Referer of
+the first request, built as the CAPTCHA builds it (see [The original Referer](#the-original-referer)): from another
+site only its origin, from this host the full URL. `originalRefererVia` says who gets it:
+
+- `"header"` (the default): when the reload's own `Referer` is missing or is the page itself, the Lambda adds
+  `x-cheq-original-referer` to the request, before RTI is called. RTI and the origin get it. A value that
+  `config.originalReferer` gives (with the Turnstile example, a valid `_cq_rf`) wins. The origin must receive the
+  header: a header-list origin request policy must list `x-cheq-original-referer`.
+- `"cookie"`: the page's script also writes `_cq_ref` for 60 seconds, in the CAPTCHA's format, for your site's own
+  scripts. The Lambda adds no header. When a CAPTCHA follows on the reload, the request that `config.challenge` gets
+  carries the header for that call only, so the CAPTCHA page can carry the value on.
+
+Use the same value as the CAPTCHA's `originalRefererVia` (in `turnstileConfig`), so a visitor who gets both pages gives
+your site the same signal.
+
+### Monitoring and logs
+
+Two kinds of lines go to the RTI logger as info lines, unless `logOutcomes` is `false`. With `debug: true` they also go
+to CloudWatch:
+
+```
+interstitial: shown, rayId=<ray id of call 1>, verdict=<verdict>, reasons=<codes>, request=<CloudFront request id>
+interstitial: <outcome>, firstRayId=<ray id of call 1>, rayId=<ray id of call 2>, verdict=<verdict>, reasons=<codes>, sessionFound=<true|false|null>, request=<CloudFront request id>
+```
+
+- **`shown`** is written when the page is served. **`would-show`** takes its place in `MONITORING` mode, where no page
+  is shown: it says that the page load would get the page in `BLOCKING` mode.
+- **The reload line** (the second format) is written in `BLOCKING` mode for a page load with a valid mark for its own
+  page, when it is not a prefetch. `<outcome>` is `passed`, `blocked` or `redirected` when RTI's action is ALLOW, BLOCK
+  or REDIRECT. When RTI wants it challenged again, it is `second-verdict:<ACTION>` or `no-session:<ACTION>`, with the
+  value of `onSecondVerdict` or `onSessionNotFound`.
+- The first ray id comes from the mark, so the two lines of one visitor can be joined. A `shown` line without a reload
+  line means that the visitor left. Count per interstitial with the first reload line per `firstRayId`.
+- **The handler waits for each line** (up to 1,000 ms, like [Telemetry](#telemetry)): a Lambda cannot log after it
+  answered. Only flagged page loads get a line, so other requests are not slowed. `logOutcomes: false` removes the
+  wait.
+
+**`customId3`.** A request with a valid mark for its own page sends RTI `customId3: interstitial:<ray id of call 1>`,
+in both modes, whatever `logOutcomes` says. In RTI's data the row of call 2 can then be joined to the row of call 1.
+
+**Debug lines** (`debug: true`): `interstitial: forward, not-a-page-load`,
+`prefetch: an empty 403 in place of the interstitial`,
+`interstitial: no tag session on the reload, try <n> of 3 after 700 ms: sessionFound=<true|false|null>` (or
+`no answer in time`), and the strategy line `action strategy: INTERSTITIAL (4), …`.
+
+**Errors** are logged as `Interstitial error handling request '<id>'`, to CloudWatch and, unless `logErrors` is
+`false`, to the RTI logger. An error while the mark is read counts as no mark (RTI is still called). An error in a log
+line changes nothing else. An error in the decision or the page forwards the request with the verdict.
+
+### The interstitial on origin-request
+
+Viewer-request is the recommended trigger (see [Architecture](#architecture)), and the interstitial needs nothing
+extra there. On origin-request, check these first:
+
+- **CloudFront can keep the page in its cache for a few seconds.** CloudFront caches an answer that an origin-request
+  function makes
+  ([Generate HTTP responses in request triggers](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/lambda-generating-http-responses.html)).
+  For an error status other than 404, 410, 414 and 501 it ignores `no-store`, and keeps the answer for the error caching
+  minimum TTL, 10 seconds by default
+  ([Control how long CloudFront caches errors](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/custom-error-pages-expiration.html)).
+  That page describes answers of an origin, and does not say whether it covers an answer of a function. If it does,
+  another visitor who asks for the same URL in those seconds gets the cached page without the Lambda running. The page
+  holds a mark for another client, so the reload has no valid mark: when the cache has expired, RTI decides for that
+  visitor as for any request, and a benign visitor gets the site. While the page is still cached, the reload gets it
+  again, and it shows "We could not check your browser." with **Try again**. Tested: CloudFront did not cache the
+  page. The 403 CAPTCHA page and the block pages are answered the same way, so this is not new with the interstitial. What you can
+  do: use viewer-request (its answers are never cached), or set the error caching minimum TTL of the page's status to
+  0 in the distribution's error pages, or use `statusCode: 200` on a cache behavior whose minimum TTL is 0.
+- **A cached page skips the Lambda,** and with it RTI and the interstitial (see
+  [Cache bypasses RTI (origin-request)](#cache-bypasses-rti-origin-request)).
+- **The cookies must reach the function:** the mark `_cq_it` and the tag's `_cq_duid`, `_cq_pvid` and `_cq_s`. All the
+  policies in `template.yaml` forward every cookie. With a policy that does not, the Lambda never sees the mark, and
+  the visitor ends on "We could not check your browser."
+- **`Sec-Fetch-Dest` or `Accept` must reach the function,** as for the CAPTCHA
+  (see [Which request gets a page](#which-request-gets-a-page)). A `GET` with neither counts as a page load, and the
+  Lambda warns once per cold start.
+- **Forward the viewer's `User-Agent`** (all the policies in `template.yaml` do). Otherwise every client has the
+  User-Agent `Amazon CloudFront`, and the mark is bound by IP only.
+- **Without the viewer's `Host`** (`OriginRequestPolicyAllExceptHost`, the `NoHost` policies) the function sees the
+  origin's host name. The mark still works. But the Lambda cannot tell that the reload's `Referer` is the page itself,
+  so in `"header"` mode it adds no `x-cheq-original-referer`, and the origin sees the page's own URL as the Referer.
+  `"cookie"` mode is not affected: the page's script writes `_cq_ref` in the browser.
+
+### Known limits
+
+- **A client can avoid the page by not asking for one.** A bot can send the headers of a script's call
+  (`Sec-Fetch-Dest: empty`), and a client such as `curl` does not ask for a page at all. Such a request gets no page,
+  neither the interstitial nor the CAPTCHA, and is forwarded with the verdict. `methods: { GET: Action.CHALLENGE }`
+  gives such a `GET` the CAPTCHA.
+- **The Lambda cannot keep a forwarded page out of the browser's cache.** It runs on the request and never sees the
+  origin's answer, so it cannot add `Cache-Control: no-store` to it as the Cloudflare Worker does. A page that was
+  forwarded while RTI wanted it challenged (`onSecondVerdict: Action.ALLOW`, or a script's fetch of a page) can be
+  shown again from the browser's cache without a request (see the known limits of
+  [Which request gets a page](#which-request-gets-a-page)).
+- **A site on plain http.** The function builds the request's URL as `https://`, so the page writes its cookies with
+  `Secure`, and a browser refuses those on a plain http page: the visitor ends on "Please allow cookies for this site,
+  then reload the page." Use the viewer protocol policy "Redirect HTTP to HTTPS". Not tested on a real http site (a
+  local run cannot show it: Chrome accepts `Secure` cookies on `localhost`).
+- **A custom error page for the page's status.** Tested: on origin-request, a custom error response of the
+  distribution for 403 (common in front of S3) replaces a 403 that the function answers with. On viewer-request it
+  does not. The CAPTCHA page has had the same status since before this version.
+- **With `onSessionNotFound: Action.ALLOW` (the default), a client that blocks the tag passes** after one extra
+  request: the page, then the reload with the mark. A client that copies the mark out of the page without running it
+  passes the same way. `BLOCK` or `CHALLENGE` stops such a client, but also real visitors whose ad blocker blocks the
+  tag.
+- **For the 60 seconds of a mark, a client without a tag session gets the no-session action on every page of the
+  site that RTI wants challenged,** not only on the page that showed the interstitial.
+- **A visitor whose tag is blocked gets the interstitial again,** about once a minute (each time the mark has expired),
+  as long as RTI wants their page loads challenged.
+- **Reload too early.** If RTI still has no tag session after the three extra calls, the visitor gets the
+  no-session action without the tag's verdict (see
+  [A reload before RTI knows the session](#a-reload-before-rti-knows-the-session)).
+- **A visitor whose IP or User-Agent changes** between the page and the reload has no valid mark. When RTI has no tag
+  session either, the visitor gets the page again, and it shows "We could not check your browser." with **Try
+  again**. `binding: { ip: "none", userAgent: true }` turns the IP part off.
+- **A `Content-Security-Policy` that forbids inline scripts stops the page.** The page's script is inline. If a
+  response headers policy of the distribution adds such a header to the function's answer, the page stays on "Checking
+  your browser". Not checked: whether CloudFront applies a response headers policy to an answer that a function makes.
+- **The reload line names RTI's action, not what the visitor got:** a `BLOCK` with `blockingStrategy: CAPTCHA` logs
+  `blocked` while the visitor gets the CAPTCHA.
+
+The [Cloudflare README](../cloudflare/README.md#known-limits) lists more cases that come from the shared page and mark
+(two tabs at once, a frozen tab, redirects of the reload).
+
+---
+
 ## Turnstile CAPTCHA Integration
 
 This is just an example for Captcha using Cloudflare Turnstile, the customer can replace it with any implementation he wants or we can provide one.
@@ -926,6 +1329,10 @@ strategy is `CAPTCHA` (the default `challengingStrategy`), three questions decid
    limits below).
 3. **Otherwise** the method's default in `actionOnSuspicious.methods` decides. Without a default the action is `ALLOW`:
    the request is forwarded with `x-cheq-rti-result`.
+
+While the [interstitial](#interstitial) is on, the page of question 2 is the interstitial page for a `GET` page load,
+whatever `challengingStrategy` says, and a rule's `Action.CHALLENGE` for such a page load means the interstitial too.
+Every other request is handled as this section says.
 
 An example with two rules and no defaults: `{ path: '^/login$', methods: ['POST'], action: Action.CHALLENGE }` and
 `{ path: '^/api/', methods: ['GET'], action: Action.ALLOW }`. What a request that RTI wants challenged gets:
@@ -1745,6 +2152,7 @@ The `integrations/core/` package is a shared TypeScript library bundled into eac
 | `RTIHelperService` | `services/rti-helper.service.ts` | Decision logic: `shouldIgnore()`, `getEventType()`, `parseCookies()`, `getAction()`, `getActionStrategy()`, `isChallengeReplyAllowed()`, `buildRtiResultHeader()`, `errorMessage()`, `getCheqCookie()`, `getHeaderByName()`, `validateConfig()`. |
 | `RTIHttpsLoggerService` | `services/rti-https-logger.service.ts` | Logger used by this integration. Sends log messages to the RTI logger endpoint over `node:https` with a keep-alive agent (idle connections closed after 50s) and gives up after 1,000ms. Swallows all errors to avoid breaking the request flow. |
 | `RTILoggerService` | `services/rti-logger.service.ts` | `fetch`-based logger used by the other CDN integrations. Same payload and error handling, no timeout. Both extend `RTILoggerServiceBase` (`services/rti-logger.service.base.ts`). |
+| `InterstitialService` | `services/interstitial.service.ts` | The passive [interstitial](#interstitial), shared with the Cloudflare integration: reads `config.interstitial`, decides (`decide()`), builds the page (`page()`) and checks the mark cookie (`readMark()`). It uses no `crypto` itself: the Lambda passes it the HMAC (`src/signing.ts`). |
 | `HttpsClient` | `services/https-client.ts` | Keep-alive JSON `POST` client on `node:http`/`node:https`, shared by `RTIHttpsService` and `RTIHttpsLoggerService`. Sends `User-Agent: cheq-rti-cloudfront`; does not follow redirects or strip a BOM (see [Differences from the previous `fetch` client](#differences-from-the-previous-fetch-client)). |
 
 ### Key Enums
@@ -1752,7 +2160,7 @@ The `integrations/core/` package is a shared TypeScript library bundled into eac
 | Enum | Values | File |
 |------|--------|------|
 | `Action` | `ALLOW=0, CHALLENGE=1, BLOCK=2, REDIRECT=3` | `models/action.model.ts` |
-| `ActionStrategy` | `ACCESS_DENIED=0, NOT_FOUND=1, REDIRECT=2, CAPTCHA=3` | `models/action-strategy.model.ts` |
+| `ActionStrategy` | `ACCESS_DENIED=0, NOT_FOUND=1, REDIRECT=2, CAPTCHA=3, INTERSTITIAL=4` (`INTERSTITIAL` is not a value for `blockingStrategy` or `challengingStrategy`: only `config.interstitial` turns it on) | `models/action-strategy.model.ts` |
 | `Mode` | `MONITORING=0, BLOCKING=1` | `models/mode.model.ts` |
 | `EventType` | `PAGE_LOAD, PURCHASE, SEARCH, REGISTRATION, ...` | `models/event-type.model.ts` |
 

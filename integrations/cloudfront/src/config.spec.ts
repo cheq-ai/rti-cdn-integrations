@@ -16,11 +16,11 @@ afterEach(() => {
 
 describe('shipped config.ts', () => {
     // These tests check config.ts as this repository ships it. A filled-in config.ts is not wrong, and "Verify config"
-    // (npm test) must pass for it: once apiKey, tagHash or a Turnstile secret is set, they are skipped.
+    // (npm test) must pass for it: once apiKey, tagHash, a Turnstile secret or interstitial.tag is set, they are skipped.
     let filledIn = false;
     const FILLED_IN = 'config.ts is filled in';
 
-    // One load of the real config.ts, to read its five secrets. It also takes the slow first load of the module graph out
+    // One load of the real config.ts, to read its five secrets and the interstitial's tag line. It also takes the slow first load of the module graph out
     // of the tests' 5 s timeout: on a busy machine that load timed out, and its warning then landed in the next test.
     beforeAll(async () => {
         vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -31,7 +31,9 @@ describe('shipped config.ts', () => {
             vi.doMock('./turnstile-challenge-example', () => ({ ...turnstileExample, createTurnstileChallenge }));
             const config = await loadConfig();
             const turnstile = createTurnstileChallenge.mock.calls[0]?.[0];
-            filledIn = [config.apiKey, config.tagHash, turnstile?.siteKey, turnstile?.secretKey, turnstile?.sessionSigningSecret]
+            // A missing tag line counts as not filled in, so an interstitial block that went missing fails the test below.
+            const tagLine = config.interstitial?.tag ?? 'REPLACE_ME';
+            filledIn = [config.apiKey, config.tagHash, turnstile?.siteKey, turnstile?.secretKey, turnstile?.sessionSigningSecret, tagLine]
                 .some(secret => secret !== 'REPLACE_ME');
         } finally {
             vi.restoreAllMocks();
@@ -97,6 +99,23 @@ describe('shipped config.ts', () => {
                 POST: Action.ALLOW, PUT: Action.ALLOW, PATCH: Action.ALLOW, DELETE: Action.ALLOW, OPTIONS: Action.ALLOW,
             },
             rules: [],
+        });
+    });
+
+    it('ships the interstitial block: on, its tag line REPLACE_ME, and the default of each setting', async ({ skip }) => {
+        skip(filledIn, FILLED_IN);
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const config = await loadConfig();
+        expect(config.interstitial).toEqual({
+            enabled: true,
+            tag: 'REPLACE_ME',
+            onSecondVerdict: Action.ALLOW,
+            onSessionNotFound: Action.ALLOW,
+            maxWaitMs: 5000,
+            statusCode: 403,
+            originalRefererVia: 'header',
+            binding: { ip: 'exact', userAgent: true },
+            logOutcomes: true,
         });
     });
 
