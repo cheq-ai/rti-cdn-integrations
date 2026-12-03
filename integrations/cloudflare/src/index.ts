@@ -17,6 +17,7 @@ import { InterstitialService } from "../../core/services/interstitial.service";
 import { InterstitialFacts, InterstitialRequest, ValidMark } from "../../core/models/interstitial.model";
 import { PageLoadHeaders } from "../../core/models/page-load-headers.model";
 import { hmacHex32, sessionBindingKey } from "./signing";
+import { SessionRetryService } from "../../core/services/session-retry.service";
 
 const logger = new RTILoggerService(`${name}-${version}`, config);
 const rtiHelperService = new RTIHelperService(config);
@@ -45,6 +46,9 @@ const RELOAD_OUTCOMES: Partial<Record<Action, string>> = {
 
 // Our block, 404 and redirect answers, and the empty 403 for a prefetch, are never cached.
 const responseHeaders = new ResponseHeaders();
+
+// Asks RTI again when the reload comes before RTI knows the tag's session (core: SessionRetryService).
+const sessionRetry = new SessionRetryService(config, rtiHelperService, (payload) => rtiService.callRTI(payload));
 
 // The requests that handle sends on with the verdict while RTI wants them challenged or blocked (in BLOCKING mode only:
 // getAction gives ALLOW in any other mode), unless a valid CAPTCHA pass let them through (waivedByValidSession). An HTML
@@ -252,12 +256,7 @@ async function handle(request: Request, originRequest: Request, context: Executi
             console.log(`RTI Request payload: ${rtiHelperService.stringifyRedactedPayload(payload)}`);
         }
 
-        // Reload too early: not handled, only written down (the owner's decision). The design says that the tag's server
-        // saves a new session in its own region at once, and copies it to the other regions in the background (read in
-        // adserver on 2026-11-17). If the reload's RTI call lands in another region within the first moments, RTI answers
-        // sessionFound: false, and the visitor gets the no-session action without the tag's verdict. Not built: when a
-        // valid mark comes with a _cq_pvid cookie and RTI says false, wait about 300 ms and call RTI once more.
-        const rtiResponse = await rtiService.callRTI(payload);
+        let rtiResponse = await rtiService.callRTI(payload);
 
         if (config.debug) {
             console.log(`RTI Response: ${JSON.stringify(rtiResponse)}`);
@@ -270,7 +269,7 @@ async function handle(request: Request, originRequest: Request, context: Executi
             context.waitUntil(log(duration));
         }
 
-        const action = rtiHelperService.getAction(rtiResponse);
+        let action = rtiHelperService.getAction(rtiResponse);
 
         if (config.debug) {
             const actionName = Action[action];
@@ -290,7 +289,16 @@ async function handle(request: Request, originRequest: Request, context: Executi
         // page would be the answer, a prefetch gets an empty 403 instead (see the CAPTCHA case of carryOutStrategy).
         // While the interstitial is on, the page for a page load is the interstitial (INTERSTITIAL), whatever
         // challengingStrategy says (see interstitialStrategy).
-        const { strategy: actionStrategy, actionOnSuspicious } = rtiHelperService.getStrategyForRequest(action, method, requestURL.pathname, pageLoad, interstitialService.on);
+        let { strategy: actionStrategy, actionOnSuspicious } = rtiHelperService.getStrategyForRequest(action, method, requestURL.pathname, pageLoad, interstitialService.on);
+
+        // The reload came before RTI knows the tag's session: wait and ask RTI again, a few times.
+        if (sessionRetry.isReloadBeforeSession(actionStrategy, mark, pvidCookie, rtiResponse)) {
+            const later = await sessionRetry.askAgain(payload, { method, path: requestURL.pathname, pageLoad }, duration,
+                (e) => logInterstitialError(context, originRequest, e));
+            if (later) {
+                ({ rtiResponse, action, actionStrategy, actionOnSuspicious } = later);
+            }
+        }
 
         // Every value as its name and its raw value. Cannot throw: a value with no name (null, undefined, an unknown number)
         // reads as "none" next to the raw value. actionOnSuspicious is set only when it decided (a rule or a method's

@@ -691,7 +691,7 @@ For example, `blockPage: { headline: "", lang: "english" }` gives these two line
 
 ### Interstitial
 
-Cloudflare only for now. While the interstitial is on, a page load that RTI wants challenged first gets a short CHEQ
+While the interstitial is on, a page load that RTI wants challenged first gets a short CHEQ
 page. The page runs your CHEQ tag and reloads by itself, and RTI then decides a second time, with the tag's data.
 Without the interstitial, the tag's data reaches RTI only with the visitor's next request, so a bot that loads one page
 and leaves is judged without that data.
@@ -714,6 +714,7 @@ request 2   GET /sofas?gclid=abc             the tag's cookies and the mark
             the Worker checks the mark ("header" mode: it sets x-cheq-original-referer
             when the reload's own Referer is missing or is the page itself)
             RTI call 2, now with the tag's data, and customId3: interstitial:<ray id of call 1>
+            (no tag session yet, but the tag's cookie is there: ask RTI again, up to 3 times, 700 ms apart)
               benign                                    -> the origin
               malicious                                 -> the blockingStrategy answer (the block page by default)
               suspicious, RTI found the tag's session   -> onSecondVerdict (Action.ALLOW by default)
@@ -825,8 +826,6 @@ interstitial off, `challengingStrategy` included (see
 - `challengingStrategy is set but not used for page loads while the interstitial is on`
 - `interstitial settings could not be read (<message>), the interstitial is off`, when reading them throws (for
   example on a value that JSON cannot write, such as a bigint)
-
-Cloudflare only for now: CloudFront and the other CDNs do not read `interstitial`.
 
 Each setting in full, below: [`enabled`](#enabled), [`tag`](#tag), [`onSecondVerdict`](#onsecondverdict),
 [`onSessionNotFound`](#onsessionnotfound), [`maxWaitMs`](#maxwaitms), [`statusCode`](#statuscode),
@@ -1083,6 +1082,34 @@ host only. `*.workers.dev` was not checked.
 `tagHash`. When it is not, or one of them is missing, the Worker logs once per cold start
 `[interstitial] interstitial.tag: the hash in its src is not tagHash, check that the tag line and tagHash belong to the same tag (see "Interstitial" in the README)`.
 The interstitial stays on.
+
+#### A reload before RTI knows the session
+
+The page reloads as soon as the tag has written its cookie, about a second after the page was served. RTI can need
+longer than that to learn the tag's new session: the tag's server saves it in its own region at once and copies it to
+the other regions in the background (read in adserver on 2026-11-17). Without help, such a reload gets
+`onSessionNotFound`, and the tag's data is not used.
+
+So the Worker asks RTI again. When all of these hold, it waits 700 ms and calls RTI once more with the same payload,
+up to 3 times, and stops at the first answer with a session. It decides on the last answer it got:
+
+1. The request would get the interstitial's decision: a `GET` page load that RTI wants challenged.
+2. It has a valid mark for this page (the reload of the page).
+3. It has the tag's `_cq_pvid` cookie, so the tag ran. A visitor whose tag was blocked is not kept waiting.
+4. RTI found no tag session (`sessionFound` is not `true`).
+
+What to know:
+
+- **It stops early** when RTI has the session, when RTI's verdict changes (benign or a block), when a call fails, or
+  when a call gets no answer in time. A failure is logged as an interstitial error. Without a usable extra answer the
+  first answer decides. If RTI has no session after the third try, `onSessionNotFound` decides.
+- **The time is capped.** The first RTI call, the waits and the extra calls together get 3.5 seconds. A try that would
+  not fit is skipped.
+- **The visitor waits** up to that long on the reload (a white tab, the page is gone by then).
+- **RTI gets up to four calls** for that request, all with the same `customId3`. The log line and `x-cheq-rti-result`
+  carry the ray id of the last one.
+- The numbers are `waitMs`, `tries` and `deadlineMs` of `SessionRetryService` in
+  [`core/services/session-retry.service.ts`](../core/services/session-retry.service.ts).
 
 #### The interstitial and the CAPTCHA
 
@@ -1346,11 +1373,9 @@ the verdict. A CAPTCHA that the decision leads to keeps its own error handling (
   [The mark cookie](#the-mark-cookie)).
 - **A visitor whose tag is blocked gets the interstitial again,** about once a minute (each time the mark has expired),
   as long as RTI wants their page loads challenged.
-- **Reload too early.** The design says that the tag's server saves a new session in its own region at once and copies
-  it to the other regions in the background (read in adserver on 2026-11-17). If the reload's RTI call lands in another
-  region within the first moments, RTI answers `sessionFound: false`, and the visitor gets the no-session action
-  without the tag's verdict. Not built: when a valid mark comes with a `_cq_pvid` cookie and RTI says `false`, wait
-  about 300 ms and call RTI once more.
+- **Reload too early.** If RTI still has no tag session after the three extra calls, the visitor gets the
+  no-session action without the tag's verdict (see
+  [A reload before RTI knows the session](#a-reload-before-rti-knows-the-session)).
 - **A visitor whose IP or User-Agent changes** between the page and the reload has no valid mark. When RTI has no tag
   session either, the visitor gets the page again, and it shows "We could not check your browser." with **Try
   again**. `binding: { ip: "none", userAgent: true }` turns the IP part off.

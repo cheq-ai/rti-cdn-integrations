@@ -4,8 +4,8 @@ import { Action } from "./action.model";
 /** Which client a mark of the interstitial belongs to. The same shape and default as the CAPTCHA's `sessionBinding`. */
 export interface ClientBinding {
   /**
-   * `"exact"`: the mark is valid only from the same client IP address (on Cloudflare `CF-Connecting-IP`). `"none"`:
-   * from any IP address.
+   * `"exact"`: the mark is valid only from the same client IP address (on Cloudflare `CF-Connecting-IP`, on
+   * CloudFront `request.clientIp`). `"none"`: from any IP address.
    */
   ip: "exact" | "none";
   /** `true`: the mark is valid only with the same User-Agent. `false`: with any User-Agent. */

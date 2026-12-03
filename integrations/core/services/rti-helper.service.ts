@@ -131,7 +131,7 @@ export class RTIHelperService extends RTIStatelessUtils {
    * (INTERSTITIAL), and `Action.CHALLENGE` from a rule also means the interstitial. Any other request (a login POST, a
    * HEAD, a GET API call) gets the answer it gets without `interstitialOn`: challengingStrategy keeps working for it,
    * and `Action.CHALLENGE` from a rule or a default is mapped by getActionStrategy, as before (the CAPTCHA, unless
-   * challengingStrategy says otherwise). A caller that does not pass `interstitialOn` (CloudFront) gets the answers
+   * challengingStrategy says otherwise). A caller that does not pass `interstitialOn` gets the answers
    * from before it existed. A block verdict never gets INTERSTITIAL, and getActionStrategy never gives it: it comes
    * only from here, for a caller that passes `true`.
    * @param action RTI's action for this request ({@link getAction})

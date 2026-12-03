@@ -18,6 +18,13 @@ const mocks = vi.hoisted(() => ({
     callRTI: vi.fn(),
     loggerInfo: vi.fn().mockResolvedValue(undefined),
     loggerError: vi.fn().mockResolvedValue(undefined),
+    // The retry's waits (a reload before RTI knows the tag session): recorded, not waited.
+    pauseWait: vi.fn().mockResolvedValue(undefined),
+    pauseWithin: vi.fn((ms: number, work: Promise<unknown>) => work),
+}));
+
+vi.mock('../../core/services/pause', () => ({
+    Pause: vi.fn().mockImplementation(function () { return { wait: mocks.pauseWait, within: mocks.pauseWithin }; }),
 }));
 
 vi.mock('../../core/services/rti.service', () => ({
@@ -925,7 +932,7 @@ describe('the mark (_cq_it) on the reload', () => {
         expect(await reloads[0].text()).toBe('<html>captcha</html>');
         expect(await reloads[1].text()).toBe('<html>captcha</html>');
         const rtiReferers = mocks.callRTI.mock.calls.map(([payload]) => (payload as RTIRequest).endUserParams.headers!['x-cheq-original-referer']);
-        expect(rtiReferers).toEqual([undefined, undefined, undefined, undefined]);
+        expect(rtiReferers.filter((referer) => referer !== undefined)).toEqual([]);
         expect(loggedLines()).toEqual([
             'interstitial: no-session:CHALLENGE, firstRayId=ray-A, rayId=ray-A2, verdict=suspicious, reasons=4,7, sessionFound=null, request=cf-A2',
             'interstitial: no-session:CHALLENGE, firstRayId=ray-B, rayId=ray-B2, verdict=suspicious, reasons=4,7, sessionFound=null, request=cf-B2',
@@ -1205,16 +1212,17 @@ describe('the mark (_cq_it) on the reload', () => {
         const mark = await markFromPage(worker);
 
         // Act: the reload on example.com, which the origin answers with a redirect to the www host; then that request
-        mocks.callRTI.mockResolvedValueOnce(rtiAnswer(false, { rayId: 'ray-2' }));
+        mocks.callRTI.mockResolvedValue(rtiAnswer(false, { rayId: 'ray-2' }));
         await run(worker, reload(mark));
-        mocks.callRTI.mockResolvedValueOnce(rtiAnswer(false, { rayId: 'ray-3' }));
+        mocks.callRTI.mockResolvedValue(rtiAnswer(false, { rayId: 'ray-3' }));
         const result = await run(worker, reload(mark, { 'cf-ray': 'ray-cf3' }, 'https://www.example.com/sofas?gclid=abc'));
 
         // Assert
         await expectForwardedWithVerdict(result);
         expect(result.forwarded!.headers.get('x-cheq-original-referer')).toBeNull();
-        expect(rtiPayload(2).customId3).toBe('interstitial:ray-1');
-        expect(rtiPayload(2).endUserParams.headers!['x-cheq-original-referer']).toBeUndefined();
+        const wwwPayload = mocks.callRTI.mock.calls.map(([payload]) => payload as RTIRequest).find((payload) => payload.customId2 === 'ray-cf3')!;
+        expect(wwwPayload.customId3).toBe('interstitial:ray-1');
+        expect(wwwPayload.endUserParams.headers!['x-cheq-original-referer']).toBeUndefined();
         expect(mocks.loggerInfo.mock.calls).toEqual([
             [SHOWN],
             [reloadLine('no-session:ALLOW', false)],
@@ -1272,6 +1280,151 @@ describe('the mark (_cq_it) on the reload', () => {
 // "cookie" mode: the Worker keeps the mark's original Referer for a CAPTCHA on the request. RTI and the origin do not
 // get it as x-cheq-original-referer. Each test serves the page first (RTI call 1: ray-1), takes the mark from the page,
 // and sends the reload (RTI call 2: ray-2).
+describe('a reload that comes before RTI knows the tag session (up to 3 more RTI calls, 700 ms apart)', () => {
+    // RTI's answer to the reload's first call: ray-2.
+    const reloadAnswer = (sessionFound: boolean | null, overrides: Parameters<typeof buildRTIResponse>[0] = {}) =>
+        rtiAnswer(sessionFound, { rayId: 'ray-2', ...overrides });
+
+    it('RTI has the session at the first extra call: one wait of 700 ms, one extra call with the same payload, and the visitor gets onSecondVerdict (forwarded), not the block of onSessionNotFound', async () => {
+        // Arrange
+        const { worker } = await loadWorker(interstitial({ onSessionNotFound: Action.BLOCK }));
+        const mark = await markFromPage(worker);
+        mocks.callRTI.mockResolvedValueOnce(reloadAnswer(false)).mockResolvedValueOnce(rtiAnswer(true, { rayId: 'ray-3' }));
+
+        // Act
+        const result = await run(worker, reload(mark));
+
+        // Assert
+        await expectForwardedWithVerdict(result);
+        expect(mocks.pauseWait.mock.calls).toEqual([[700]]);
+        expect(mocks.pauseWithin).toHaveBeenCalledOnce();
+        expect(mocks.callRTI).toHaveBeenCalledTimes(3);
+        expect(rtiPayload(2)).toBe(rtiPayload(1));
+        expect(rtiPayload(2).customId3).toBe('interstitial:ray-1');
+        expect(result.forwarded!.headers.get('x-cheq-rti-result')).toContain('"rayId":"ray-3"');
+        expect(mocks.loggerInfo.mock.calls).toEqual([[SHOWN], [reloadLine('second-verdict:ALLOW', true, { rayId: 'ray-3' })]]);
+    });
+
+    it('RTI has no session at any of the three extra calls: onSessionNotFound decides on the last answer, and RTI is not asked a fourth time', async () => {
+        // Arrange
+        const { worker } = await loadWorker(interstitial({ onSessionNotFound: Action.BLOCK }));
+        const mark = await markFromPage(worker);
+        mocks.callRTI.mockResolvedValueOnce(reloadAnswer(false))
+            .mockResolvedValueOnce(rtiAnswer(false, { rayId: 'ray-3' }))
+            .mockResolvedValueOnce(rtiAnswer(false, { rayId: 'ray-4' }))
+            .mockResolvedValueOnce(rtiAnswer(false, { rayId: 'ray-5' }))
+            .mockResolvedValueOnce(rtiAnswer(true, { rayId: 'ray-6' }));
+
+        // Act
+        const { response, originFetch } = await run(worker, reload(mark));
+
+        // Assert
+        expect(response.status).toBe(403);
+        expect(await response.text()).toContain('ray-5');
+        expect(originFetch).not.toHaveBeenCalled();
+        expect(mocks.pauseWait.mock.calls).toEqual([[700], [700], [700]]);
+        expect(mocks.callRTI).toHaveBeenCalledTimes(5);
+        expect(mocks.loggerInfo.mock.calls[1]).toEqual([reloadLine('no-session:BLOCK', false, { rayId: 'ray-5' })]);
+    });
+
+    it('an extra call says benign: forwarded with that verdict, the line says passed, and no more calls are made', async () => {
+        // Arrange: no session in that answer, so only the new verdict stops the tries
+        const { worker } = await loadWorker();
+        const mark = await markFromPage(worker);
+        mocks.callRTI.mockResolvedValueOnce(reloadAnswer(null)).mockResolvedValueOnce(rtiAnswer(false, { rayId: 'ray-3', verdict: 'benign' }));
+
+        // Act
+        const result = await run(worker, reload(mark));
+
+        // Assert
+        await expectForwardedWithVerdict(result, 'benign');
+        expect(mocks.callRTI).toHaveBeenCalledTimes(3);
+        expect(mocks.loggerInfo.mock.calls[1]).toEqual([reloadLine('passed', false, { rayId: 'ray-3', verdict: 'benign' })]);
+    });
+
+    it.each([
+        ['the tag wrote no _cq_pvid (it did not run)', (mark: string) => reload(mark, { cookie: `_cq_it=${mark}` }), reloadAnswer(false)],
+        ['RTI has the session at the first call', (mark: string) => reload(mark), reloadAnswer(true)],
+        ['the mark is for another path', (mark: string) => reload(mark, {}, 'https://example.com/sofas/'), reloadAnswer(false)],
+        ['the request is not a page load', (mark: string) => reload(mark, { 'Sec-Fetch-Dest': 'empty' }), reloadAnswer(false)],
+        ['RTI says benign', (mark: string) => reload(mark), reloadAnswer(false, { verdict: 'benign' })],
+    ])('no wait and no extra call when %s', async (_, request, answer) => {
+        // Arrange
+        const { worker } = await loadWorker();
+        const mark = await markFromPage(worker);
+        mocks.callRTI.mockResolvedValueOnce(answer);
+
+        // Act
+        await run(worker, request(mark));
+
+        // Assert
+        expect(mocks.pauseWait).not.toHaveBeenCalled();
+        expect(mocks.callRTI).toHaveBeenCalledTimes(2);
+    });
+
+    it('no wait for a page load without a mark: it gets the page at once', async () => {
+        // Arrange
+        const { worker } = await loadWorker();
+
+        // Act
+        const { response } = await run(worker, pageLoad({ cookie: '_cq_pvid=pv1' }));
+
+        // Assert
+        await expectInterstitialPage(response);
+        expect(mocks.pauseWait).not.toHaveBeenCalled();
+        expect(mocks.callRTI).toHaveBeenCalledOnce();
+    });
+
+    it('no wait in MONITORING mode', async () => {
+        // Arrange: the mark comes from a BLOCKING copy with the same apiKey
+        const blocking = await loadWorker();
+        const mark = await markFromPage(blocking.worker);
+        const { worker } = await loadWorker({ mode: Mode.MONITORING });
+        mocks.callRTI.mockResolvedValueOnce(reloadAnswer(false));
+
+        // Act
+        await run(worker, reload(mark));
+
+        // Assert
+        expect(mocks.pauseWait).not.toHaveBeenCalled();
+        expect(mocks.callRTI).toHaveBeenCalledTimes(2);
+    });
+
+    it('an extra call fails: the error is logged, no more calls are made, and the first answer decides', async () => {
+        // Arrange
+        expectError = true;
+        const { worker } = await loadWorker(interstitial({ onSessionNotFound: Action.BLOCK }));
+        const mark = await markFromPage(worker);
+        mocks.callRTI.mockResolvedValueOnce(reloadAnswer(false)).mockRejectedValueOnce(new Error('RTI is down'));
+
+        // Act
+        const { response } = await run(worker, reload(mark));
+
+        // Assert
+        expect(response.status).toBe(403);
+        expect(await response.text()).toContain('ray-2');
+        expect(mocks.callRTI).toHaveBeenCalledTimes(3);
+        expect(mocks.loggerError).toHaveBeenCalledWith("Interstitial error handling request 'ray-cf2': RTI is down");
+        expect(mocks.loggerInfo.mock.calls[1]).toEqual([reloadLine('no-session:BLOCK', false)]);
+    });
+
+    it('an extra call gives no answer in time: no more calls are made, and the first answer decides', async () => {
+        // Arrange
+        const { worker } = await loadWorker();
+        const mark = await markFromPage(worker);
+        mocks.callRTI.mockResolvedValue(reloadAnswer(false));
+        mocks.pauseWithin.mockResolvedValueOnce(undefined);
+
+        // Act
+        const result = await run(worker, reload(mark));
+
+        // Assert
+        await expectForwardedWithVerdict(result);
+        expect(mocks.callRTI).toHaveBeenCalledTimes(3);
+        expect(mocks.loggerInfo.mock.calls[1]).toEqual([reloadLine('no-session:ALLOW', false)]);
+    });
+});
+
 describe('"cookie" mode (originalRefererVia "cookie")', () => {
     // The base config's interstitial block in "cookie" mode, with `settings` over it.
     const cookieMode = (settings: Record<string, unknown> = {}) => interstitial({ originalRefererVia: 'cookie', ...settings });
