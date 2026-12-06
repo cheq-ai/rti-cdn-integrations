@@ -257,7 +257,10 @@ async function handle(request: Request, originRequest: Request, context: Executi
             console.log(`RTI Request payload: ${rtiHelperService.stringifyRedactedPayload(payload)}`);
         }
 
-        let rtiResponse = await rtiService.callRTI(payload);
+        // A reload that came before RTI knows the tag's session asks RTI again (sessionRetry).
+        const rtiResponse = await sessionRetry.callRTI(payload,
+            { mark, method, path: requestURL.pathname, pageLoad, startedAt: startRTI },
+            (e) => logInterstitialError(context, originRequest, e));
 
         if (config.debug) {
             console.log(`RTI Response: ${JSON.stringify(rtiResponse)}`);
@@ -270,7 +273,7 @@ async function handle(request: Request, originRequest: Request, context: Executi
             context.waitUntil(log(duration));
         }
 
-        let action = rtiHelperService.getAction(rtiResponse);
+        const action = rtiHelperService.getAction(rtiResponse);
 
         if (config.debug) {
             const actionName = Action[action];
@@ -290,16 +293,7 @@ async function handle(request: Request, originRequest: Request, context: Executi
         // page would be the answer, a prefetch gets an empty 403 instead (see the CAPTCHA case of carryOutStrategy).
         // While the interstitial is on, the page for a page load is the interstitial (INTERSTITIAL), whatever
         // challengingStrategy says (see interstitialStrategy).
-        let { strategy: actionStrategy, actionOnSuspicious } = rtiHelperService.getStrategyForRequest(action, method, requestURL.pathname, pageLoad, interstitialService.on);
-
-        // The reload came before RTI knows the tag's session: wait and ask RTI again, a few times.
-        if (sessionRetry.isReloadBeforeSession(actionStrategy, mark, pvidCookie, rtiResponse)) {
-            const later = await sessionRetry.askAgain(payload, { method, path: requestURL.pathname, pageLoad }, duration,
-                (e) => logInterstitialError(context, originRequest, e));
-            if (later) {
-                ({ rtiResponse, action, actionStrategy, actionOnSuspicious } = later);
-            }
-        }
+        const { strategy: actionStrategy, actionOnSuspicious } = rtiHelperService.getStrategyForRequest(action, method, requestURL.pathname, pageLoad, interstitialService.on);
 
         // Every value as its name and its raw value. Cannot throw: a value with no name (null, undefined, an unknown number)
         // reads as "none" next to the raw value. actionOnSuspicious is set only when it decided (a rule or a method's

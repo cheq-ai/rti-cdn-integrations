@@ -1046,7 +1046,7 @@ What to know:
   tries add up to about 2.5 seconds.
 - **The visitor waits** up to that long on the reload (a white tab, the page is gone by then). Most wait 700 ms.
 - **RTI gets up to four calls** for that request, all with the same `customId3`. The log line and `x-cheq-rti-result`
-  carry the ray id of the last one.
+  carry the ray id of the last one. With `telemetry` on, `rti_duration` counts the waits and the extra calls too.
 - **Measured** on the dev distribution (2026-12-03, one place, viewer-request, fresh cookies each run). With three
   tries of 700 ms, RTI had the session in 20 of 20 runs: at the first call in 1, at try 1 in 8, at try 2 in 9, at
   try 3 in 2. Before that, with one extra call after 1 second, it still had none in 5 of 25 runs.

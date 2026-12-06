@@ -173,20 +173,21 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
             console.log(`RTI Request payload: ${rtiHelperService.stringifyRedactedPayload(payload)}`);
         }
 
-        // Call RTI service
-        let rtiResponse = await rtiService.callRTI(payload);
-        const firstCallMs = Date.now() - startRTI;
+        // Call RTI service. A reload that came before RTI knows the tag's session asks RTI again (sessionRetry).
+        const rtiResponse = await sessionRetry.callRTI(payload,
+            { mark, method: cfRequest.method, path: requestURL.pathname, pageLoad, startedAt: startRTI },
+            (e) => logInterstitialError(event, e));
 
         if (isDebugEnabled) {
             console.log(`RTI Response: ${JSON.stringify(rtiResponse)}`);
         }
 
         if (config.telemetry) {
-            await logger.info(`rti_duration: ${firstCallMs}`);
+            await logger.info(`rti_duration: ${Date.now() - startRTI}`);
         }
 
         // Get action from RTI response and handle accordingly
-        let action = rtiHelperService.getAction(rtiResponse);
+        const action = rtiHelperService.getAction(rtiResponse);
 
         if (isDebugEnabled) {
             const actionName = Action[action];
@@ -212,16 +213,7 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
         // docs, "Control origin requests with a policy"; legacy cache settings: see the README), so there they must
         // include Sec-Fetch-Dest and Accept (the warning below says so once per cold start).
         // While the interstitial is on, a page load gets the interstitial page instead (see interstitialStrategy).
-        let { strategy: actionStrategy, actionOnSuspicious } = rtiHelperService.getStrategyForRequest(action, cfRequest.method, requestURL.pathname, pageLoad, interstitialService.on);
-
-        // The reload came before RTI knows the tag's session: wait and ask RTI again, a few times.
-        if (sessionRetry.isReloadBeforeSession(actionStrategy, mark, pvidCookie, rtiResponse)) {
-            const later = await sessionRetry.askAgain(payload, { method: cfRequest.method, path: requestURL.pathname, pageLoad }, firstCallMs,
-                (e) => logInterstitialError(event, e));
-            if (later) {
-                ({ rtiResponse, action, actionStrategy, actionOnSuspicious } = later);
-            }
-        }
+        const { strategy: actionStrategy, actionOnSuspicious } = rtiHelperService.getStrategyForRequest(action, cfRequest.method, requestURL.pathname, pageLoad, interstitialService.on);
 
         // Every value as its name and its raw value. Cannot throw: a value with no name (null, undefined, an unknown number)
         // reads as "none" next to the raw value. actionOnSuspicious is set only when it decided (a rule or a method's

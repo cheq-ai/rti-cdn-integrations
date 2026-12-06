@@ -1121,7 +1121,7 @@ What to know:
   not fit is skipped.
 - **The visitor waits** up to that long on the reload (a white tab, the page is gone by then).
 - **RTI gets up to four calls** for that request, all with the same `customId3`. The log line and `x-cheq-rti-result`
-  carry the ray id of the last one.
+  carry the ray id of the last one. With `telemetry` on, `rti_duration` counts the waits and the extra calls too.
 - **You can change it** with [`sessionRetry`](#sessionretry). The 3.5 seconds stay as they are.
 
 #### The interstitial and the CAPTCHA
