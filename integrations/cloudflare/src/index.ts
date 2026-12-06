@@ -17,7 +17,7 @@ import { InterstitialService } from "../../core/services/interstitial.service";
 import { InterstitialFacts, InterstitialRequest, ValidMark } from "../../core/models/interstitial.model";
 import { PageLoadHeaders } from "../../core/models/page-load-headers.model";
 import { hmacHex32, sessionBindingKey } from "./signing";
-import { SessionRetryService } from "../../core/services/session-retry.service";
+import { RTISessionRetryService } from "../../core/services/rti-session-retry.service";
 
 const logger = new RTILoggerService(`${name}-${version}`, config);
 const rtiHelperService = new RTIHelperService(config);
@@ -47,9 +47,8 @@ const RELOAD_OUTCOMES: Partial<Record<Action, string>> = {
 // Our block, 404 and redirect answers, and the empty 403 for a prefetch, are never cached.
 const responseHeaders = new ResponseHeaders();
 
-// Asks RTI again when the reload comes before RTI knows the tag's session (core: SessionRetryService).
-const sessionRetry = new SessionRetryService(config, rtiHelperService, (payload) => rtiService.callRTI(payload),
-    interstitialService.settings?.sessionRetry);
+// Asks RTI again when the reload comes before RTI knows the tag's session (core: RTISessionRetryService).
+const rtiSessionRetry = new RTISessionRetryService(rtiService, interstitialService.settings?.rtiSessionRetry, config);
 
 // The requests that handle sends on with the verdict while RTI wants them challenged or blocked (in BLOCKING mode only:
 // getAction gives ALLOW in any other mode), unless a valid CAPTCHA pass let them through (waivedByValidSession). An HTML
@@ -257,8 +256,8 @@ async function handle(request: Request, originRequest: Request, context: Executi
             console.log(`RTI Request payload: ${rtiHelperService.stringifyRedactedPayload(payload)}`);
         }
 
-        // A reload that came before RTI knows the tag's session asks RTI again (sessionRetry).
-        const rtiResponse = await sessionRetry.callRTI(payload,
+        // A reload that came before RTI knows the tag's session asks RTI again (rtiSessionRetry).
+        const rtiResponse = await rtiSessionRetry.callRTI(payload,
             { mark, method, path: requestURL.pathname, pageLoad, startedAt: startRTI },
             (e) => logInterstitialError(context, originRequest, e));
 
@@ -583,18 +582,18 @@ async function readMark(originRequest: Request, pageLoad: boolean, context: Exec
 
 // Whether the request gets the reload line: in BLOCKING mode, a page load with a valid mark for its own page that is not
 // a prefetch.
-function getsReloadLine(mark: ValidMark, pageLoad: boolean, pageLoadHeaders: PageLoadHeaders): boolean {
+function shouldSendReloadLine(mark: ValidMark, pageLoad: boolean, pageLoadHeaders: PageLoadHeaders): boolean {
     return config.mode === Mode.BLOCKING && pageLoad && mark.forThisPage && !rtiHelperService.isPrefetch(pageLoadHeaders);
 }
 
 /**
- * Sends the reload line for `outcome` when the request gets one (getsReloadLine). `mark` is the request's valid mark, if
+ * Sends the reload line for `outcome` when the request gets one (shouldSendReloadLine). `mark` is the request's valid mark, if
  * it has one. Used by handle and by the act case of interstitialStrategy. No log line may change what the request
  * gets: an error while the line is checked, built or sent is logged, and nothing else changes.
  */
 function sendReloadLine(context: ExecutionContext, outcome: string, mark: ValidMark | undefined, pageLoad: boolean, pageLoadHeaders: PageLoadHeaders, rtiResponse: RTIResponse, originRequest: Request): void {
     try {
-        if (mark !== undefined && getsReloadLine(mark, pageLoad, pageLoadHeaders)) {
+        if (mark !== undefined && shouldSendReloadLine(mark, pageLoad, pageLoadHeaders)) {
             sendOutcomeLine(context, reloadLine(outcome, mark, rtiResponse, originRequest));
         }
     } catch (e) {

@@ -20,7 +20,7 @@ import { InterstitialService } from '../../core/services/interstitial.service';
 import { InterstitialFacts, InterstitialRequest, ValidMark } from '../../core/models/interstitial.model';
 import { PageLoadHeaders } from '../../core/models/page-load-headers.model';
 import { MarkSigning } from './signing';
-import { SessionRetryService } from '../../core/services/session-retry.service';
+import { RTISessionRetryService } from '../../core/services/rti-session-retry.service';
 
 export enum RequestType {
   VIEWER_REQUEST,
@@ -47,9 +47,8 @@ const RELOAD_OUTCOMES: Partial<Record<Action, string>> = {
 // Our block, 404 and redirect answers, and the empty 403 for a prefetch, are never cached.
 const responseHeaders = new ResponseHeaders();
 
-// Asks RTI again when the reload comes before RTI knows the tag's session (core: SessionRetryService).
-const sessionRetry = new SessionRetryService(config, rtiHelperService, (payload) => rtiService.callRTI(payload),
-    interstitialService.settings?.sessionRetry);
+// Asks RTI again when the reload comes before RTI knows the tag's session (core: RTISessionRetryService).
+const rtiSessionRetry = new RTISessionRetryService(rtiService, interstitialService.settings?.rtiSessionRetry, config);
 
 // Our answer to the request. `undefined` in its place means: send the request on with the verdict.
 type Answered = { result: CloudFrontRequestResult };
@@ -173,8 +172,8 @@ export const handle = async (event: CloudFrontRequestEvent, requestType: Request
             console.log(`RTI Request payload: ${rtiHelperService.stringifyRedactedPayload(payload)}`);
         }
 
-        // Call RTI service. A reload that came before RTI knows the tag's session asks RTI again (sessionRetry).
-        const rtiResponse = await sessionRetry.callRTI(payload,
+        // Call RTI service. A reload that came before RTI knows the tag's session asks RTI again (rtiSessionRetry).
+        const rtiResponse = await rtiSessionRetry.callRTI(payload,
             { mark, method: cfRequest.method, path: requestURL.pathname, pageLoad, startedAt: startRTI },
             (e) => logInterstitialError(event, e));
 
@@ -476,14 +475,14 @@ async function readMark(event: CloudFrontRequestEvent, cfRequest: CloudFrontRequ
 }
 
 // The reload line is only for BLOCKING mode, a page load, a mark for this page, and not a prefetch.
-function getsReloadLine(mark: ValidMark, pageLoad: boolean, pageLoadHeaders: PageLoadHeaders): boolean {
+function shouldSendReloadLine(mark: ValidMark, pageLoad: boolean, pageLoadHeaders: PageLoadHeaders): boolean {
     return config.mode === Mode.BLOCKING && pageLoad && mark.forThisPage && !rtiHelperService.isPrefetch(pageLoadHeaders);
 }
 
 // Sends the reload line if the request gets one. An error here is logged and changes nothing else.
 async function sendReloadLine(event: CloudFrontRequestEvent, outcome: string, mark: ValidMark | undefined, pageLoad: boolean, pageLoadHeaders: PageLoadHeaders, rtiResponse: RTIResponse): Promise<void> {
     try {
-        if (mark !== undefined && getsReloadLine(mark, pageLoad, pageLoadHeaders)) {
+        if (mark !== undefined && shouldSendReloadLine(mark, pageLoad, pageLoadHeaders)) {
             await sendOutcomeLine(reloadLine(outcome, mark, rtiResponse, event));
         }
     } catch (e) {

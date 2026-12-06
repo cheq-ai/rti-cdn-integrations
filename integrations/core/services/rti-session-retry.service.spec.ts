@@ -1,13 +1,20 @@
-// cspell:ignore pvid
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
-import { SessionRetryService, type RetriedRequest } from './session-retry.service';
-import { RTIHelperService } from './rti-helper.service';
-import { Pause } from './pause';
+import { RTISessionRetryService, type RetriedRequest } from './rti-session-retry.service';
 import { Mode } from '../models/mode.model';
 import type { Config } from '../models/config.interface';
-import type { SessionRetrySettings, ValidMark } from '../models/interstitial.model';
+import type { RTISessionRetrySettings, ValidMark } from '../models/interstitial.model';
 import type { RTIRequest } from '../models/rti-request.model';
 import type { RTIResponse } from '../models/rti-response.model';
+
+// The waits: recorded, not waited. Pause itself is tested in pause.spec.ts.
+const mocks = vi.hoisted(() => ({
+  wait: vi.fn(),
+  within: vi.fn(),
+}));
+
+vi.mock('./pause', () => ({
+  Pause: vi.fn().mockImplementation(function () { return { wait: mocks.wait, within: mocks.within }; }),
+}));
 
 // RTI's answer: suspicious unless said otherwise, with metadata.sessionFound. Only the fields the retry reads.
 const answer = (sessionFound: boolean | null, { verdict = 'suspicious', rayId = 'ray-2' } = {}): RTIResponse => ({
@@ -18,11 +25,10 @@ const answer = (sessionFound: boolean | null, { verdict = 'suspicious', rayId = 
   cheqDetection: { reasons: [] },
 } as unknown as RTIResponse);
 
-// The reload's payload: it carries the tag's _cq_pvid cookie.
-const PAYLOAD = { tagHash: 't', apiKey: 'k', pvidCookie: 'pv2' } as RTIRequest;
+const PAYLOAD = { tagHash: 't', apiKey: 'k' } as RTIRequest;
 const MARK: ValidMark = { firstRayId: 'ray-1', forThisPage: true };
 
-// The reload of the page: a mark for this page, a page load. The 3.5 seconds started 100 ms ago.
+// The reload of the interstitial page: a mark for this page, a page load. The 3.5 seconds started 100 ms ago.
 const reload = (overrides: Partial<RetriedRequest> = {}): RetriedRequest => ({
   mark: MARK,
   method: 'GET',
@@ -35,27 +41,30 @@ const reload = (overrides: Partial<RetriedRequest> = {}): RetriedRequest => ({
 // RTI's first answer to the reload: no session yet.
 const EARLY = answer(false, { rayId: 'ray-1' });
 
-// The shipped setting: interstitial.sessionRetry.
-const SHIPPED: SessionRetrySettings = { tries: 3, waitMs: 700 };
+// The shipped setting: interstitial.rtiSessionRetry.
+const SHIPPED: RTISessionRetrySettings = { tries: 6, waitMs: 350 };
 
-// A retry over a fake RTI and a fake pause that does not wait. Without `settings`: the shipped ones.
-const build = (config: Partial<Config> = {}, ...given: [SessionRetrySettings | undefined] | []) => {
+// A retry over a fake RTI service. Without `settings`: the shipped ones.
+const build = (config: Partial<Config> = {}, ...given: [RTISessionRetrySettings | undefined] | []) => {
   const settings = given.length === 0 ? SHIPPED : given[0];
   const fullConfig = { mode: Mode.BLOCKING, apiKey: 'k', tagHash: 't', ...config } as Config;
   const callRTI = vi.fn<(payload: RTIRequest) => Promise<RTIResponse>>();
-  const wait = vi.fn<(ms: number) => Promise<void>>().mockResolvedValue(undefined);
-  const within = vi.fn((_ms: number, work: Promise<unknown>) => work);
   const onError = vi.fn();
-  const retry = new SessionRetryService(fullConfig, new RTIHelperService(fullConfig), callRTI, settings, { wait, within } as unknown as Pause);
-  return { retry, callRTI, wait, within, onError };
+  const retry = new RTISessionRetryService({ callRTI }, settings, fullConfig);
+  return { retry, callRTI, onError };
 };
+
+beforeEach(() => {
+  mocks.wait.mockReset().mockResolvedValue(undefined);
+  mocks.within.mockReset().mockImplementation((_ms: number, work: Promise<unknown>) => work);
+});
 
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
-describe('SessionRetryService.callRTI: when it asks again', () => {
+describe('RTISessionRetryService.callRTI: when it asks again', () => {
   test.each([
     ['RTI found no session', answer(false)],
     ['RTI does not say', answer(null)],
@@ -74,35 +83,45 @@ describe('SessionRetryService.callRTI: when it asks again', () => {
     expect(callRTI).toHaveBeenCalledTimes(2);
   });
 
-  test.each([
-    ['RTI has the session', PAYLOAD, {}, answer(true)],
-    ['the tag wrote no cookie', { ...PAYLOAD, pvidCookie: undefined }, {}, EARLY],
-    ['the tag cookie is empty', { ...PAYLOAD, pvidCookie: '' }, {}, EARLY],
-    ['there is no mark', PAYLOAD, { mark: undefined }, EARLY],
-    ['the mark is for another page', PAYLOAD, { mark: { ...MARK, forThisPage: false } }, EARLY],
-    ['the request is not a page load', PAYLOAD, { pageLoad: false }, EARLY],
-    ['RTI says benign', PAYLOAD, {}, answer(false, { verdict: 'benign' })],
-    ['RTI says malicious', PAYLOAD, {}, answer(false, { verdict: 'malicious' })],
-  ])('gives the first answer, with no wait and no extra call, when %s', async (_, payload: RTIRequest, overrides: Partial<RetriedRequest>, firstAnswer) => {
+  test('asks again also without the tag\'s _cq_pvid cookie in the payload', async () => {
     // Arrange
-    const { retry, callRTI, wait } = build();
-    callRTI.mockResolvedValueOnce(firstAnswer);
+    const { retry, callRTI } = build();
+    callRTI.mockResolvedValueOnce(EARLY).mockResolvedValueOnce(answer(true));
 
     // Act
-    const result = await retry.callRTI(payload, reload(overrides), vi.fn());
+    await retry.callRTI({ ...PAYLOAD, pvidCookie: undefined }, reload(), vi.fn());
 
     // Assert
-    expect(result).toBe(firstAnswer);
-    expect(wait).not.toHaveBeenCalled();
-    expect(callRTI.mock.calls).toEqual([[payload]]);
+    expect(callRTI).toHaveBeenCalledTimes(2);
   });
 
   test.each([
-    ['tries is 0', { tries: 0, waitMs: 700 }],
+    ['RTI has the session', {}, answer(true)],
+    ['there is no mark', { mark: undefined }, EARLY],
+    ['the mark is for another page', { mark: { ...MARK, forThisPage: false } }, EARLY],
+    ['the request is not a page load', { pageLoad: false }, EARLY],
+    ['RTI says benign', {}, answer(false, { verdict: 'benign' })],
+    ['RTI says malicious', {}, answer(false, { verdict: 'malicious' })],
+  ])('gives the first answer, with no wait and no extra call, when %s', async (_, overrides: Partial<RetriedRequest>, firstAnswer) => {
+    // Arrange
+    const { retry, callRTI } = build();
+    callRTI.mockResolvedValueOnce(firstAnswer);
+
+    // Act
+    const result = await retry.callRTI(PAYLOAD, reload(overrides), vi.fn());
+
+    // Assert
+    expect(result).toBe(firstAnswer);
+    expect(mocks.wait).not.toHaveBeenCalled();
+    expect(callRTI.mock.calls).toEqual([[PAYLOAD]]);
+  });
+
+  test.each([
+    ['tries is 0', { tries: 0, waitMs: 350 }],
     ['there are no settings (the interstitial is off)', undefined],
   ])('gives the first answer, with no wait and no extra call, when %s', async (_, settings) => {
     // Arrange
-    const { retry, callRTI, wait } = build({}, settings);
+    const { retry, callRTI } = build({}, settings);
     callRTI.mockResolvedValueOnce(EARLY);
 
     // Act
@@ -110,7 +129,7 @@ describe('SessionRetryService.callRTI: when it asks again', () => {
 
     // Assert
     expect(result).toBe(EARLY);
-    expect(wait).not.toHaveBeenCalled();
+    expect(mocks.wait).not.toHaveBeenCalled();
     expect(callRTI).toHaveBeenCalledOnce();
   });
 
@@ -140,23 +159,28 @@ describe('SessionRetryService.callRTI: when it asks again', () => {
   });
 });
 
-describe('SessionRetryService.callRTI: the extra calls', () => {
-  test('takes tries and waitMs from the settings: { tries: 5, waitMs: 200 } makes five waits of 200 ms', async () => {
+describe('RTISessionRetryService.callRTI: the extra calls', () => {
+  test('with the shipped { tries: 6, waitMs: 350 }: up to six waits of 350 ms', async () => {
     // Arrange
-    const { retry, callRTI, wait } = build({}, { tries: 5, waitMs: 200 });
-    callRTI.mockResolvedValue(answer(false));
+    const { retry, callRTI } = build();
+    const sixth = answer(false, { rayId: 'ray-8' });
+    callRTI.mockResolvedValueOnce(EARLY)
+      .mockResolvedValueOnce(answer(false)).mockResolvedValueOnce(answer(false)).mockResolvedValueOnce(answer(false))
+      .mockResolvedValueOnce(answer(false)).mockResolvedValueOnce(answer(false)).mockResolvedValueOnce(sixth)
+      .mockResolvedValueOnce(answer(true));
 
     // Act
-    await retry.callRTI(PAYLOAD, reload(), vi.fn());
+    const result = await retry.callRTI(PAYLOAD, reload(), vi.fn());
 
-    // Assert
-    expect(wait.mock.calls).toEqual([[200], [200], [200], [200], [200]]);
-    expect(callRTI).toHaveBeenCalledTimes(6);
+    // Assert: the sixth extra answer comes back, and there is no seventh extra call
+    expect(result).toBe(sixth);
+    expect(mocks.wait.mock.calls).toEqual([[350], [350], [350], [350], [350], [350]]);
+    expect(callRTI).toHaveBeenCalledTimes(7);
   });
 
   test('with { tries: 1, waitMs: 300 }: one wait of 300 ms and one extra call, also when RTI has no session', async () => {
     // Arrange
-    const { retry, callRTI, wait } = build({}, { tries: 1, waitMs: 300 });
+    const { retry, callRTI } = build({}, { tries: 1, waitMs: 300 });
     const extra = answer(false, { rayId: 'ray-3' });
     callRTI.mockResolvedValueOnce(EARLY).mockResolvedValueOnce(extra);
 
@@ -165,13 +189,13 @@ describe('SessionRetryService.callRTI: the extra calls', () => {
 
     // Assert
     expect(result).toBe(extra);
-    expect(wait.mock.calls).toEqual([[300]]);
+    expect(mocks.wait.mock.calls).toEqual([[300]]);
     expect(callRTI).toHaveBeenCalledTimes(2);
   });
 
   test('a waitMs longer than the 3.5 seconds: no try fits, so the first answer comes back', async () => {
     // Arrange
-    const { retry, callRTI, wait } = build({}, { tries: 3, waitMs: 10000 });
+    const { retry, callRTI } = build({}, { tries: 3, waitMs: 10000 });
     callRTI.mockResolvedValueOnce(EARLY);
 
     // Act
@@ -179,13 +203,13 @@ describe('SessionRetryService.callRTI: the extra calls', () => {
 
     // Assert
     expect(result).toBe(EARLY);
-    expect(wait).not.toHaveBeenCalled();
+    expect(mocks.wait).not.toHaveBeenCalled();
     expect(callRTI).toHaveBeenCalledOnce();
   });
 
   test('RTI has the session at the first extra call: one wait, one extra call with the same payload', async () => {
     // Arrange
-    const { retry, callRTI, wait, within, onError } = build();
+    const { retry, callRTI, onError } = build();
     const found = answer(true, { rayId: 'ray-3' });
     callRTI.mockResolvedValueOnce(EARLY).mockResolvedValueOnce(found);
 
@@ -194,15 +218,15 @@ describe('SessionRetryService.callRTI: the extra calls', () => {
 
     // Assert
     expect(result).toBe(found);
-    expect(wait.mock.calls).toEqual([[700]]);
-    expect(within).toHaveBeenCalledOnce();
+    expect(mocks.wait.mock.calls).toEqual([[350]]);
+    expect(mocks.within).toHaveBeenCalledOnce();
     expect(callRTI.mock.calls).toEqual([[PAYLOAD], [PAYLOAD]]);
     expect(onError).not.toHaveBeenCalled();
   });
 
   test('RTI has the session only at the third extra call: three waits and three extra calls', async () => {
     // Arrange
-    const { retry, callRTI, wait } = build();
+    const { retry, callRTI } = build();
     const found = answer(true, { rayId: 'ray-5' });
     callRTI.mockResolvedValueOnce(EARLY).mockResolvedValueOnce(answer(false)).mockResolvedValueOnce(answer(null))
       .mockResolvedValueOnce(found);
@@ -212,22 +236,7 @@ describe('SessionRetryService.callRTI: the extra calls', () => {
 
     // Assert
     expect(result).toBe(found);
-    expect(wait.mock.calls).toEqual([[700], [700], [700]]);
-    expect(callRTI).toHaveBeenCalledTimes(4);
-  });
-
-  test('RTI never has the session: the third extra answer comes back, and there is no fourth extra call', async () => {
-    // Arrange
-    const { retry, callRTI } = build();
-    const third = answer(false, { rayId: 'ray-5' });
-    callRTI.mockResolvedValueOnce(EARLY).mockResolvedValueOnce(answer(false)).mockResolvedValueOnce(answer(false))
-      .mockResolvedValueOnce(third).mockResolvedValueOnce(answer(true));
-
-    // Act
-    const result = await retry.callRTI(PAYLOAD, reload(), vi.fn());
-
-    // Assert
-    expect(result).toBe(third);
+    expect(mocks.wait.mock.calls).toEqual([[350], [350], [350]]);
     expect(callRTI).toHaveBeenCalledTimes(4);
   });
 
@@ -248,39 +257,35 @@ describe('SessionRetryService.callRTI: the extra calls', () => {
   describe('the 3.5 seconds for the first call, the waits and the extra calls', () => {
     beforeEach(() => {
       vi.useFakeTimers();
+      // A wait moves the clock, as a real wait does.
+      mocks.wait.mockImplementation(async (ms: number) => { vi.setSystemTime(Date.now() + ms); });
     });
 
-    // A retry whose wait moves the clock, as a real wait does.
-    const timed = () => {
-      const built = build();
-      built.wait.mockImplementation(async (ms: number) => { vi.setSystemTime(Date.now() + ms); });
-      built.callRTI.mockResolvedValue(answer(false));
-      return built;
-    };
-
-    test('a first call of 2800 ms leaves no room for a try', async () => {
+    test('a first call of 3200 ms leaves no room for a try', async () => {
       // Arrange
-      const { retry, callRTI, wait } = timed();
+      const { retry, callRTI } = build();
+      callRTI.mockResolvedValue(answer(false));
 
       // Act
-      await retry.callRTI(PAYLOAD, reload({ startedAt: Date.now() - 2800 }), vi.fn());
+      await retry.callRTI(PAYLOAD, reload({ startedAt: Date.now() - 3200 }), vi.fn());
 
       // Assert
-      expect(wait).not.toHaveBeenCalled();
+      expect(mocks.wait).not.toHaveBeenCalled();
       expect(callRTI).toHaveBeenCalledOnce();
     });
 
-    test('a first call of 1500 ms leaves room for two tries, and each extra call gets the time that is left', async () => {
+    test('a first call of 1500 ms leaves room for five tries, and each extra call gets the time that is left', async () => {
       // Arrange
-      const { retry, callRTI, wait, within } = timed();
+      const { retry, callRTI } = build();
+      callRTI.mockResolvedValue(answer(false));
 
       // Act
       await retry.callRTI(PAYLOAD, reload({ startedAt: Date.now() - 1500 }), vi.fn());
 
       // Assert
-      expect(wait).toHaveBeenCalledTimes(2);
-      expect(callRTI).toHaveBeenCalledTimes(3);
-      expect(within.mock.calls.map(([ms]) => ms)).toEqual([1300, 600]);
+      expect(mocks.wait).toHaveBeenCalledTimes(5);
+      expect(callRTI).toHaveBeenCalledTimes(6);
+      expect(mocks.within.mock.calls.map(([ms]) => ms)).toEqual([1650, 1300, 950, 600, 250]);
     });
   });
 
@@ -315,8 +320,8 @@ describe('SessionRetryService.callRTI: the extra calls', () => {
 
   test('an extra call gives no answer in time: no more calls, and the first answer comes back', async () => {
     // Arrange
-    const { retry, callRTI, within, onError } = build();
-    within.mockResolvedValueOnce(undefined);
+    const { retry, callRTI, onError } = build();
+    mocks.within.mockResolvedValueOnce(undefined);
     callRTI.mockResolvedValueOnce(EARLY).mockResolvedValue(answer(true));
 
     // Act
@@ -344,20 +349,20 @@ describe('SessionRetryService.callRTI: the extra calls', () => {
   test('with debug on, one line per try says what RTI found', async () => {
     // Arrange
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const { retry, callRTI, within } = build({ debug: true });
+    const { retry, callRTI } = build({ debug: true }, { tries: 3, waitMs: 350 });
     const noMetadata = { ...answer(false), metadata: undefined } as unknown as RTIResponse;
     callRTI.mockResolvedValueOnce(EARLY).mockResolvedValueOnce(answer(false)).mockResolvedValueOnce(noMetadata)
       .mockResolvedValueOnce(answer(true));
-    within.mockImplementationOnce((_ms, work) => work).mockImplementationOnce((_ms, work) => work).mockResolvedValueOnce(undefined);
+    mocks.within.mockImplementationOnce((_ms, work) => work).mockImplementationOnce((_ms, work) => work).mockResolvedValueOnce(undefined);
 
     // Act
     await retry.callRTI(PAYLOAD, reload(), vi.fn());
 
     // Assert
     expect(log.mock.calls.map(([line]) => line)).toEqual([
-      'interstitial: no tag session on the reload, try 1 of 3 after 700 ms: sessionFound=false',
-      'interstitial: no tag session on the reload, try 2 of 3 after 700 ms: sessionFound=null',
-      'interstitial: no tag session on the reload, try 3 of 3 after 700 ms: no answer in time',
+      'interstitial: no tag session on the reload, try 1 of 3 after 350 ms: sessionFound=false',
+      'interstitial: no tag session on the reload, try 2 of 3 after 350 ms: sessionFound=null',
+      'interstitial: no tag session on the reload, try 3 of 3 after 350 ms: no answer in time',
     ]);
   });
 
@@ -372,26 +377,5 @@ describe('SessionRetryService.callRTI: the extra calls', () => {
 
     // Assert
     expect(log).not.toHaveBeenCalled();
-  });
-
-  test('without a pause of its own, it really waits 700 ms before the extra call', async () => {
-    // Arrange
-    vi.useFakeTimers();
-    const config = { mode: Mode.BLOCKING, apiKey: 'k', tagHash: 't' } as Config;
-    const found = answer(true);
-    const callRTI = vi.fn<(payload: RTIRequest) => Promise<RTIResponse>>().mockResolvedValueOnce(EARLY).mockResolvedValue(found);
-    const retry = new SessionRetryService(config, new RTIHelperService(config), callRTI, SHIPPED);
-
-    // Act
-    const calling = retry.callRTI(PAYLOAD, reload(), vi.fn());
-    await vi.advanceTimersByTimeAsync(699);
-    const callsBefore = callRTI.mock.calls.length;
-    await vi.advanceTimersByTimeAsync(1);
-    const result = await calling;
-
-    // Assert
-    expect(callsBefore).toBe(1);
-    expect(callRTI).toHaveBeenCalledTimes(2);
-    expect(result).toBe(found);
   });
 });

@@ -10,7 +10,7 @@ import {
   InterstitialRequest,
   InterstitialSettings,
   ResolvedInterstitialSettings,
-  SessionRetrySettings,
+  RTISessionRetrySettings,
   ValidMark,
 } from "../models/interstitial.model";
 import { InterstitialScriptValues, interstitialPage } from "../helpers/interstitial-page-helpers";
@@ -39,7 +39,7 @@ const PARAGRAPH_SEPARATOR = String.fromCharCode(0x2029);
 /** The default of `binding`: the default of the CAPTCHA's `sessionBinding`. */
 const DEFAULT_BINDING: ClientBinding = { ip: "exact", userAgent: true };
 
-const DEFAULT_SESSION_RETRY: SessionRetrySettings = { tries: 3, waitMs: 700 };
+const DEFAULT_RTI_SESSION_RETRY: RTISessionRetrySettings = { tries: 6, waitMs: 350 };
 
 /** The mark's cookie name. */
 const MARK_NAME = "_cq_it";
@@ -386,8 +386,8 @@ function readSettings(config: Config): { settings?: ResolvedInterstitialSettings
   const onSecondVerdict = valueOf("onSecondVerdict", isAction, "an Action", Action.ALLOW, "Action.ALLOW");
   const onSessionNotFound = valueOf("onSessionNotFound", isAction, "an Action", Action.ALLOW, "Action.ALLOW");
   const maxWaitMs = valueOf("maxWaitMs", isWholeNumberFrom(1000, 30000), "a whole number from 1000 to 30000", 5000);
-  const sessionRetry = valueOf("sessionRetry", isSessionRetry,
-    "{ tries: a whole number from 0, waitMs: a whole number from 0 }", DEFAULT_SESSION_RETRY);
+  const rtiSessionRetry = valueOf("rtiSessionRetry", isValidRetryConfig,
+    "{ tries: a whole number from 0, waitMs: a whole number from 0 }", DEFAULT_RTI_SESSION_RETRY);
   const statusCode = valueOf("statusCode", isStatusCode, "200 or a whole number from 400 to 599", 403);
   const originalRefererVia = valueOf("originalRefererVia", isRefererMode, '"header" or "cookie"', "header");
   const binding = valueOf("binding", isClientBinding, '{ ip: "exact" or "none", userAgent: true or false }', DEFAULT_BINDING);
@@ -406,7 +406,7 @@ function readSettings(config: Config): { settings?: ResolvedInterstitialSettings
       onSessionNotFound,
       maxWaitMs,
       // A copy of the two values, so that the settings share no object with the config.
-      sessionRetry: { tries: sessionRetry.tries, waitMs: sessionRetry.waitMs },
+      rtiSessionRetry: { tries: rtiSessionRetry.tries, waitMs: rtiSessionRetry.waitMs },
       statusCode,
       originalRefererVia,
       // A copy of the two values, so that the settings share no object with the config.
@@ -486,20 +486,20 @@ const isClientBinding = (value: unknown): value is ClientBinding =>
   && typeof (value as ClientBinding).userAgent === "boolean";
 
 /** `{ tries, waitMs }`, both whole numbers from 0. No upper limit: the retry's own time cap bounds them. */
-const isSessionRetry = (value: unknown): value is SessionRetrySettings =>
+const isValidRetryConfig = (value: unknown): value is RTISessionRetrySettings =>
   typeof value === "object" && value !== null
-  && isWholeNumberFrom(0, Number.MAX_SAFE_INTEGER)((value as SessionRetrySettings).tries)
-  && isWholeNumberFrom(0, Number.MAX_SAFE_INTEGER)((value as SessionRetrySettings).waitMs);
+  && isWholeNumberFrom(0, Number.MAX_SAFE_INTEGER)((value as RTISessionRetrySettings).tries)
+  && isWholeNumberFrom(0, Number.MAX_SAFE_INTEGER)((value as RTISessionRetrySettings).waitMs);
 
 /**
- * Freezes the settings, their tag attributes, each pair of them, their binding and their sessionRetry, and gives the
+ * Freezes the settings, their tag attributes, each pair of them, their binding and their rtiSessionRetry, and gives the
  * settings back.
  */
 function freezeSettings(settings: ResolvedInterstitialSettings): ResolvedInterstitialSettings {
   settings.tagAttributes.forEach(pair => Object.freeze(pair));
   Object.freeze(settings.tagAttributes);
   Object.freeze(settings.binding);
-  Object.freeze(settings.sessionRetry);
+  Object.freeze(settings.rtiSessionRetry);
   return Object.freeze(settings);
 }
 

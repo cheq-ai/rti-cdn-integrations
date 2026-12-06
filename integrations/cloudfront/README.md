@@ -619,7 +619,7 @@ CloudFront Event
          (see "Which request gets a page"; no strategy, e.g. a CHALLENGE
           that is not a page load → as ALLOW: header with the real verdict)
          INTERSTITIAL (a GET page load, interstitial on, see "Interstitial"):
-           the reload, with the tag's cookie but no tag session yet → ask RTI again, up to 3 × 700 ms
+           the reload, no tag session yet → ask RTI again, up to 6 × 350 ms
            RTI has the tag's session → onSecondVerdict
            else a valid mark         → onSessionNotFound
            else a prefetch           → empty 403 (no body)
@@ -913,7 +913,7 @@ request 2   GET /sofas?gclid=abc             the tag's cookies and the mark
             the Lambda checks the mark ("header" mode: it sets x-cheq-original-referer
             when the reload's own Referer is missing or is the page itself)
             RTI call 2, now with the tag's data, and customId3: interstitial:<ray id of call 1>
-            (no tag session yet, but the tag's cookie is there: ask RTI again, up to 3 times, 700 ms apart)
+            (no tag session yet: ask RTI again, up to 6 times, 350 ms apart)
               benign                                    -> the origin
               malicious                                 -> the blockingStrategy answer (the block page by default)
               suspicious, RTI found the tag's session   -> onSecondVerdict (Action.ALLOW by default)
@@ -969,7 +969,7 @@ on.
 | `onSecondVerdict` | What a `GET` page load gets when RTI wants it challenged and has found the tag's session | `Action.ALLOW` | `Action.ALLOW`, `Action.BLOCK`, `Action.REDIRECT` or `Action.CHALLENGE` |
 | `onSessionNotFound` | What a `GET` page load with a valid mark gets when RTI wants it challenged and has no tag session | `Action.ALLOW` | the same four |
 | `maxWaitMs` | How long the page waits for the tag before it reloads anyway, in milliseconds | `5000` | a whole number from 1000 to 30000 |
-| `sessionRetry` | How the reload asks RTI again when RTI does not know the tag's session yet, see [A reload before RTI knows the session](#a-reload-before-rti-knows-the-session) | `{ tries: 3, waitMs: 700 }` | `tries`: a whole number from 0 (`0`: off), `waitMs`: a whole number from 0, in milliseconds |
+| `rtiSessionRetry` | How the reload asks RTI again when RTI does not know the tag's session yet, see [A reload before RTI knows the session](#a-reload-before-rti-knows-the-session) | `{ tries: 6, waitMs: 350 }` | `tries`: a whole number from 0 (`0`: off), `waitMs`: a whole number from 0, in milliseconds |
 | `statusCode` | The HTTP status of the page | `403` | `200`, or a whole number from 400 to 599. On origin-request, read [The interstitial on origin-request](#the-interstitial-on-origin-request) |
 | `originalRefererVia` | How the original Referer is delivered after the reload | `"header"` | `"header"` (`x-cheq-original-referer`) or `"cookie"` (`_cq_ref`) |
 | `binding` | Which client a mark belongs to | `{ ip: "exact", userAgent: true }` | `ip`: `"exact"` or `"none"`, `userAgent`: `true` or `false`. The IP is `request.clientIp`, as for the CAPTCHA's [session binding](#session-binding) |
@@ -1027,30 +1027,28 @@ longer than that to learn the tag's new session. On the dev distribution (2026-1
 answered `sessionFound: false` on every reload, 0.7 to 1.1 seconds after the page, and `true` for a request 4.6
 seconds after it. Without help, such a reload gets `onSessionNotFound`, and the tag's data is not used.
 
-So the Lambda asks RTI again. When all of these hold, it waits 700 ms and calls RTI once more with the same payload,
-up to 3 times (the defaults of `sessionRetry`), and stops at the first answer with a session. It decides on the last
+So the Lambda asks RTI again. When all of these hold, it waits 350 ms and calls RTI once more with the same payload,
+up to 6 times (the defaults of `rtiSessionRetry`), and stops at the first answer with a session. It decides on the last
 answer it got:
 
 1. The request would get the interstitial's decision: a `GET` page load that RTI wants challenged.
 2. It has a valid mark for this page (the reload of the page).
-3. It has the tag's `_cq_pvid` cookie, so the tag ran. A visitor whose tag was blocked is not kept waiting.
-4. RTI found no tag session (`sessionFound` is not `true`).
+3. RTI found no tag session (`sessionFound` is not `true`).
 
 What to know:
 
 - **It stops early** when RTI has the session, when RTI's verdict changes (benign or a block), when a call fails, or
   when a call gets no answer in time. A failure is logged as an interstitial error. Without a usable extra answer the
-  first answer decides. If RTI has no session after the third try, `onSessionNotFound` decides.
+  first answer decides. If RTI has no session after the last try, `onSessionNotFound` decides.
+- **A visitor whose tag was blocked waits too,** since there is no session to find, and then gets
+  `onSessionNotFound`.
 - **The time is capped.** The first RTI call, the waits and the extra calls together get 3.5 seconds. A try that would
-  not fit is skipped, so the function stays inside the 5 seconds of a viewer-request trigger. With a fast RTI the three
+  not fit is skipped, so the function stays inside the 5 seconds of a viewer-request trigger. With a fast RTI the six
   tries add up to about 2.5 seconds.
-- **The visitor waits** up to that long on the reload (a white tab, the page is gone by then). Most wait 700 ms.
-- **RTI gets up to four calls** for that request, all with the same `customId3`. The log line and `x-cheq-rti-result`
+- **The visitor waits** up to that long on the reload (a white tab, the page is gone by then).
+- **RTI gets up to seven calls** for that request, all with the same `customId3`. The log line and `x-cheq-rti-result`
   carry the ray id of the last one. With `telemetry` on, `rti_duration` counts the waits and the extra calls too.
-- **Measured** on the dev distribution (2026-12-03, one place, viewer-request, fresh cookies each run). With three
-  tries of 700 ms, RTI had the session in 20 of 20 runs: at the first call in 1, at try 1 in 8, at try 2 in 9, at
-  try 3 in 2. Before that, with one extra call after 1 second, it still had none in 5 of 25 runs.
-- **You can change it** with `sessionRetry: { tries, waitMs }` in the `interstitial` block. `tries: 0` turns it off:
+- **You can change it** with `rtiSessionRetry: { tries, waitMs }` in the `interstitial` block. `tries: 0` turns it off:
   the first answer decides. The 3.5 seconds stay as they are, so a try that would not fit is skipped.
 
 ### The interstitial and the CAPTCHA
@@ -1158,7 +1156,7 @@ in both modes, whatever `logOutcomes` says. In RTI's data the row of call 2 can 
 
 **Debug lines** (`debug: true`): `interstitial: forward, not-a-page-load`,
 `prefetch: an empty 403 in place of the interstitial`,
-`interstitial: no tag session on the reload, try <n> of 3 after 700 ms: sessionFound=<true|false|null>` (or
+`interstitial: no tag session on the reload, try <n> of <tries> after <waitMs> ms: sessionFound=<true|false|null>` (or
 `no answer in time`), and the strategy line `action strategy: INTERSTITIAL (4), …`.
 
 **Errors** are logged as `Interstitial error handling request '<id>'`, to CloudWatch and, unless `logErrors` is

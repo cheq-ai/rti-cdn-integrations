@@ -1,11 +1,11 @@
-// cspell:ignore pvid
 import { ActionStrategy } from "../models/action-strategy.model";
 import { Config } from "../models/config.interface";
-import { SessionRetrySettings, ValidMark } from "../models/interstitial.model";
+import { RTISessionRetrySettings, ValidMark } from "../models/interstitial.model";
 import { RTIRequest } from "../models/rti-request.model";
 import { RTIResponse } from "../models/rti-response.model";
 import { Pause } from "./pause";
 import { RTIHelperService } from "./rti-helper.service";
+import { RTIServiceBase } from "./rti-service.base";
 
 /** Total time for the first RTI call, the waits and the extra calls. Fits a function with a 5 second limit. */
 const DEADLINE_MS = 3500;
@@ -25,54 +25,50 @@ export interface RetriedRequest {
  * Calls RTI for a request. The interstitial page reloads about a second after it is served, and RTI can need longer
  * to learn the tag's new session. So when the reload has no tag session yet, it waits and asks RTI again, a few times.
  */
-export class SessionRetryService {
+export class RTISessionRetryService {
+  readonly #rtiService: Pick<RTIServiceBase, "callRTI">;
   readonly #tries: number;
   readonly #waitMs: number;
   readonly #config: Config;
   readonly #helper: RTIHelperService;
-  readonly #callRTI: (payload: RTIRequest) => Promise<RTIResponse>;
-  readonly #pause: Pause;
+  readonly #pause = new Pause();
 
   /**
-   * @param config for `debug`
-   * @param helper turns RTI's answer into an action and a strategy
-   * @param callRTI the CDN's own call to RTI
-   * @param settings the checked interstitial.sessionRetry. `undefined` while the interstitial is off: no extra call.
-   * @param pause the waiting. A test gives its own.
+   * @param rtiService the CDN's RTI service
+   * @param settings the checked interstitial.rtiSessionRetry. `undefined` while the interstitial is off: no extra call.
+   * @param config for the action of RTI's answer, and for `debug`
    */
-  constructor(config: Config, helper: RTIHelperService, callRTI: (payload: RTIRequest) => Promise<RTIResponse>,
-    settings: SessionRetrySettings | undefined, pause: Pause = new Pause()) {
+  constructor(rtiService: Pick<RTIServiceBase, "callRTI">, settings: RTISessionRetrySettings | undefined, config: Config) {
+    this.#rtiService = rtiService;
     this.#tries = settings?.tries ?? 0;
     this.#waitMs = settings?.waitMs ?? 0;
     this.#config = config;
-    this.#helper = helper;
-    this.#callRTI = callRTI;
-    this.#pause = pause;
+    this.#helper = new RTIHelperService(config);
   }
 
   /**
-   * Calls RTI. If this is a reload that came before RTI knows the tag's session, asks RTI again and gives the last
-   * answer. Otherwise gives the first answer. An error of the first call is thrown, as from the CDN's own call.
+   * Calls RTI. If this is the reload of the interstitial page and RTI has no tag session yet, asks RTI again and gives
+   * the last answer. Otherwise gives the first answer. An error of the first call is thrown, as from the RTI service.
    * @param payload the payload. An extra call sends the same one.
    * @param request the mark, method, path, whether it is a page load, and the start time
    * @param onError gets an error of an extra call. No more tries are made after it, and the last good answer is given.
    */
   async callRTI(payload: RTIRequest, request: RetriedRequest, onError: (e: unknown) => void | Promise<void>): Promise<RTIResponse> {
-    const first = await this.#callRTI(payload);
-    if (!this.#isReloadBeforeSession(first, payload, request)) {
+    const first = await this.#rtiService.callRTI(payload);
+    if (!this.#isRetryNeeded(first, request)) {
       return first;
     }
     return (await this.#askAgain(payload, request, onError)) ?? first;
   }
 
   /**
-   * True for the reload of the interstitial page when the tag ran (its _cq_pvid cookie is there) but RTI has no session
-   * yet. A visitor whose tag did not run is not kept waiting. Always false with `tries` 0. An answer that cannot be read
-   * gives false: the caller then meets it as before.
+   * True for the reload of the interstitial page when RTI has no tag session yet. Always false with `tries` 0. An answer
+   * that cannot be read gives false: the caller then meets it as before.
    */
-  #isReloadBeforeSession(rtiResponse: RTIResponse, payload: RTIRequest, request: RetriedRequest): boolean {
-    if (this.#tries === 0 || request.mark?.forThisPage !== true || !payload.pvidCookie
-      || rtiResponse?.metadata?.sessionFound === true) {
+  #isRetryNeeded(rtiResponse: RTIResponse, request: RetriedRequest): boolean {
+    // The mark was made for this path: the interstitial was just shown for this page, and this is its reload.
+    const wasInterstitialJustShownForThisPage = request.mark?.forThisPage === true;
+    if (this.#tries === 0 || !wasInterstitialJustShownForThisPage || rtiResponse?.metadata?.sessionFound === true) {
       return false;
     }
     try {
@@ -97,7 +93,7 @@ export class SessionRetryService {
           break;
         }
         await this.#pause.wait(this.#waitMs);
-        const rtiResponse = await this.#pause.within(leftMs, this.#callRTI(payload));
+        const rtiResponse = await this.#pause.within(leftMs, this.#rtiService.callRTI(payload));
         if (this.#config.debug) {
           console.log(`interstitial: no tag session on the reload, try ${attempt} of ${this.#tries} after ${this.#waitMs} ms: ${rtiResponse ? `sessionFound=${rtiResponse.metadata?.sessionFound ?? null}` : "no answer in time"}`);
         }

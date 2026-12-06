@@ -1280,12 +1280,12 @@ describe('the mark (_cq_it) on the reload', () => {
 // "cookie" mode: the Worker keeps the mark's original Referer for a CAPTCHA on the request. RTI and the origin do not
 // get it as x-cheq-original-referer. Each test serves the page first (RTI call 1: ray-1), takes the mark from the page,
 // and sends the reload (RTI call 2: ray-2).
-describe('a reload that comes before RTI knows the tag session (up to 3 more RTI calls, 700 ms apart)', () => {
+describe('a reload that comes before RTI knows the tag session (up to 6 more RTI calls, 350 ms apart)', () => {
     // RTI's answer to the reload's first call: ray-2.
     const reloadAnswer = (sessionFound: boolean | null, overrides: Parameters<typeof buildRTIResponse>[0] = {}) =>
         rtiAnswer(sessionFound, { rayId: 'ray-2', ...overrides });
 
-    it('RTI has the session at the first extra call: one wait of 700 ms, one extra call with the same payload, and the visitor gets onSecondVerdict (forwarded), not the block of onSessionNotFound', async () => {
+    it('RTI has the session at the first extra call: one wait of 350 ms, one extra call with the same payload, and the visitor gets onSecondVerdict (forwarded), not the block of onSessionNotFound', async () => {
         // Arrange
         const { worker } = await loadWorker(interstitial({ onSessionNotFound: Action.BLOCK }));
         const mark = await markFromPage(worker);
@@ -1296,7 +1296,7 @@ describe('a reload that comes before RTI knows the tag session (up to 3 more RTI
 
         // Assert
         await expectForwardedWithVerdict(result);
-        expect(mocks.pauseWait.mock.calls).toEqual([[700]]);
+        expect(mocks.pauseWait.mock.calls).toEqual([[350]]);
         expect(mocks.pauseWithin).toHaveBeenCalledOnce();
         expect(mocks.callRTI).toHaveBeenCalledTimes(3);
         expect(rtiPayload(2)).toBe(rtiPayload(1));
@@ -1305,7 +1305,7 @@ describe('a reload that comes before RTI knows the tag session (up to 3 more RTI
         expect(mocks.loggerInfo.mock.calls).toEqual([[SHOWN], [reloadLine('second-verdict:ALLOW', true, { rayId: 'ray-3' })]]);
     });
 
-    it('RTI has no session at any of the three extra calls: onSessionNotFound decides on the last answer, and RTI is not asked a fourth time', async () => {
+    it('RTI has no session at any of the six extra calls: onSessionNotFound decides on the last answer, and RTI is not asked a seventh time', async () => {
         // Arrange
         const { worker } = await loadWorker(interstitial({ onSessionNotFound: Action.BLOCK }));
         const mark = await markFromPage(worker);
@@ -1313,18 +1313,21 @@ describe('a reload that comes before RTI knows the tag session (up to 3 more RTI
             .mockResolvedValueOnce(rtiAnswer(false, { rayId: 'ray-3' }))
             .mockResolvedValueOnce(rtiAnswer(false, { rayId: 'ray-4' }))
             .mockResolvedValueOnce(rtiAnswer(false, { rayId: 'ray-5' }))
-            .mockResolvedValueOnce(rtiAnswer(true, { rayId: 'ray-6' }));
+            .mockResolvedValueOnce(rtiAnswer(false, { rayId: 'ray-6' }))
+            .mockResolvedValueOnce(rtiAnswer(false, { rayId: 'ray-7' }))
+            .mockResolvedValueOnce(rtiAnswer(false, { rayId: 'ray-8' }))
+            .mockResolvedValueOnce(rtiAnswer(true, { rayId: 'ray-9' }));
 
         // Act
         const { response, originFetch } = await run(worker, reload(mark));
 
         // Assert
         expect(response.status).toBe(403);
-        expect(await response.text()).toContain('ray-5');
+        expect(await response.text()).toContain('ray-8');
         expect(originFetch).not.toHaveBeenCalled();
-        expect(mocks.pauseWait.mock.calls).toEqual([[700], [700], [700]]);
-        expect(mocks.callRTI).toHaveBeenCalledTimes(5);
-        expect(mocks.loggerInfo.mock.calls[1]).toEqual([reloadLine('no-session:BLOCK', false, { rayId: 'ray-5' })]);
+        expect(mocks.pauseWait.mock.calls).toEqual([[350], [350], [350], [350], [350], [350]]);
+        expect(mocks.callRTI).toHaveBeenCalledTimes(8);
+        expect(mocks.loggerInfo.mock.calls[1]).toEqual([reloadLine('no-session:BLOCK', false, { rayId: 'ray-8' })]);
     });
 
     it('an extra call says benign: forwarded with that verdict, the line says passed, and no more calls are made', async () => {
@@ -1343,7 +1346,6 @@ describe('a reload that comes before RTI knows the tag session (up to 3 more RTI
     });
 
     it.each([
-        ['the tag wrote no _cq_pvid (it did not run)', (mark: string) => reload(mark, { cookie: `_cq_it=${mark}` }), reloadAnswer(false)],
         ['RTI has the session at the first call', (mark: string) => reload(mark), reloadAnswer(true)],
         ['the mark is for another path', (mark: string) => reload(mark, {}, 'https://example.com/sofas/'), reloadAnswer(false)],
         ['the request is not a page load', (mark: string) => reload(mark, { 'Sec-Fetch-Dest': 'empty' }), reloadAnswer(false)],
@@ -1362,6 +1364,20 @@ describe('a reload that comes before RTI knows the tag session (up to 3 more RTI
         expect(mocks.callRTI).toHaveBeenCalledTimes(2);
     });
 
+    it('asks again also when the tag wrote no _cq_pvid', async () => {
+        // Arrange
+        const { worker } = await loadWorker();
+        const mark = await markFromPage(worker);
+        mocks.callRTI.mockResolvedValueOnce(reloadAnswer(false)).mockResolvedValueOnce(rtiAnswer(true, { rayId: 'ray-3' }));
+
+        // Act
+        await run(worker, reload(mark, { cookie: `_cq_it=${mark}` }));
+
+        // Assert
+        expect(mocks.pauseWait.mock.calls).toEqual([[350]]);
+        expect(mocks.callRTI).toHaveBeenCalledTimes(3);
+    });
+
     it('no wait for a page load without a mark: it gets the page at once', async () => {
         // Arrange
         const { worker } = await loadWorker();
@@ -1375,9 +1391,9 @@ describe('a reload that comes before RTI knows the tag session (up to 3 more RTI
         expect(mocks.callRTI).toHaveBeenCalledOnce();
     });
 
-    it('with sessionRetry { tries: 1, waitMs: 300 }: one wait of 300 ms and one extra call, also when RTI has no session', async () => {
+    it('with rtiSessionRetry { tries: 1, waitMs: 300 }: one wait of 300 ms and one extra call, also when RTI has no session', async () => {
         // Arrange
-        const { worker } = await loadWorker(interstitial({ sessionRetry: { tries: 1, waitMs: 300 } }));
+        const { worker } = await loadWorker(interstitial({ rtiSessionRetry: { tries: 1, waitMs: 300 } }));
         const mark = await markFromPage(worker);
         mocks.callRTI.mockResolvedValue(reloadAnswer(false));
 
@@ -1389,9 +1405,9 @@ describe('a reload that comes before RTI knows the tag session (up to 3 more RTI
         expect(mocks.callRTI).toHaveBeenCalledTimes(3);
     });
 
-    it('with sessionRetry tries 0: no wait and no extra call', async () => {
+    it('with rtiSessionRetry tries 0: no wait and no extra call', async () => {
         // Arrange
-        const { worker } = await loadWorker(interstitial({ sessionRetry: { tries: 0, waitMs: 700 } }));
+        const { worker } = await loadWorker(interstitial({ rtiSessionRetry: { tries: 0, waitMs: 350 } }));
         const mark = await markFromPage(worker);
         mocks.callRTI.mockResolvedValue(reloadAnswer(false));
 

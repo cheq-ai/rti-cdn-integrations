@@ -225,7 +225,7 @@ export const config: CloudfrontConfig = {
         onSecondVerdict: Action.ALLOW,       // suspicious, and RTI has the tag's session (on the reload, or the tag ran on an earlier page): ALLOW, BLOCK, REDIRECT or CHALLENGE (the CAPTCHA)
         onSessionNotFound: Action.ALLOW,     // suspicious again, with a valid mark, and RTI has no tag session: the same four
         maxWaitMs: 5000,                     // how long the page waits for the tag before it reloads anyway
-        sessionRetry: { tries: 3, waitMs: 700 }, // the reload came before RTI knows the tag's session: ask RTI again, up to `tries` times, `waitMs` apart (tries 0: off)
+        rtiSessionRetry: { tries: 6, waitMs: 350 }, // the reload came before RTI knows the tag's session: ask RTI again, up to `tries` times, `waitMs` apart (tries 0: off)
         statusCode: 403,                     // the status of the interstitial page: 200, or 400 to 599 (README: 403 or 503, and what CloudFront caches)
         originalRefererVia: "header",        // as the CAPTCHA: "header" (x-cheq-original-referer) or "cookie" (_cq_ref)
         binding: { ip: "exact", userAgent: true }, // which client a mark belongs to, as the CAPTCHA's sessionBinding
