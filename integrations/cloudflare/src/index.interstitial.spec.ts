@@ -1375,6 +1375,34 @@ describe('a reload that comes before RTI knows the tag session (up to 3 more RTI
         expect(mocks.callRTI).toHaveBeenCalledOnce();
     });
 
+    it('with sessionRetry { tries: 1, waitMs: 300 }: one wait of 300 ms and one extra call, also when RTI has no session', async () => {
+        // Arrange
+        const { worker } = await loadWorker(interstitial({ sessionRetry: { tries: 1, waitMs: 300 } }));
+        const mark = await markFromPage(worker);
+        mocks.callRTI.mockResolvedValue(reloadAnswer(false));
+
+        // Act
+        await run(worker, reload(mark));
+
+        // Assert
+        expect(mocks.pauseWait.mock.calls).toEqual([[300]]);
+        expect(mocks.callRTI).toHaveBeenCalledTimes(3);
+    });
+
+    it('with sessionRetry tries 0: no wait and no extra call', async () => {
+        // Arrange
+        const { worker } = await loadWorker(interstitial({ sessionRetry: { tries: 0, waitMs: 700 } }));
+        const mark = await markFromPage(worker);
+        mocks.callRTI.mockResolvedValue(reloadAnswer(false));
+
+        // Act
+        await run(worker, reload(mark));
+
+        // Assert
+        expect(mocks.pauseWait).not.toHaveBeenCalled();
+        expect(mocks.callRTI).toHaveBeenCalledTimes(2);
+    });
+
     it('no wait in MONITORING mode', async () => {
         // Arrange: the mark comes from a BLOCKING copy with the same apiKey
         const blocking = await loadWorker();

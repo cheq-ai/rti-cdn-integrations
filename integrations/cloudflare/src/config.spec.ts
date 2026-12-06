@@ -140,6 +140,7 @@ describe('shipped config.ts', () => {
             onSecondVerdict: Action.ALLOW,
             onSessionNotFound: Action.ALLOW,
             maxWaitMs: 5000,
+            sessionRetry: { tries: 3, waitMs: 700 },
             statusCode: 403,
             originalRefererVia: 'header',
             binding: { ip: 'exact', userAgent: true },

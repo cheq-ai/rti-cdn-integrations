@@ -48,7 +48,8 @@ const RELOAD_OUTCOMES: Partial<Record<Action, string>> = {
 const responseHeaders = new ResponseHeaders();
 
 // Asks RTI again when the reload comes before RTI knows the tag's session (core: SessionRetryService).
-const sessionRetry = new SessionRetryService(config, rtiHelperService, (payload) => rtiService.callRTI(payload));
+const sessionRetry = new SessionRetryService(config, rtiHelperService, (payload) => rtiService.callRTI(payload),
+    interstitialService.settings?.sessionRetry);
 
 // The requests that handle sends on with the verdict while RTI wants them challenged or blocked (in BLOCKING mode only:
 // getAction gives ALLOW in any other mode), unless a valid CAPTCHA pass let them through (waivedByValidSession). An HTML

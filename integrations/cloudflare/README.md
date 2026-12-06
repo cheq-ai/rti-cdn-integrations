@@ -791,6 +791,7 @@ on. Left out, such a setting gets its default without a warning (`null` is a wro
 | `onSecondVerdict` | What a `GET` page load gets when RTI wants it challenged and has found the tag's session | `Action.ALLOW` | `Action.ALLOW`, `Action.BLOCK`, `Action.REDIRECT` or `Action.CHALLENGE` | A warning, and `Action.ALLOW` |
 | `onSessionNotFound` | What a `GET` page load with a valid mark gets when RTI wants it challenged and has no tag session | `Action.ALLOW` | the same four | A warning, and `Action.ALLOW` |
 | `maxWaitMs` | How long the page waits for the tag before it reloads anyway, in milliseconds | `5000` | a whole number from 1000 to 30000 | A warning, and `5000` |
+| `sessionRetry` | How the reload asks RTI again when RTI does not know the tag's session yet, see [A reload before RTI knows the session](#a-reload-before-rti-knows-the-session) | `{ tries: 3, waitMs: 700 }` | `tries`: a whole number from 0 (`0`: off), `waitMs`: a whole number from 0, in milliseconds | A warning, and the default |
 | `statusCode` | The HTTP status of the page | `403` | `200`, or a whole number from 400 to 599 | A warning, and `403` |
 | `originalRefererVia` | How the original Referer is delivered after the reload, see [The original Referer after the interstitial](#the-original-referer-after-the-interstitial) | `"header"` | `"header"` or `"cookie"` | A warning, and `"header"` |
 | `binding` | Which client a mark belongs to, see [The mark cookie](#the-mark-cookie) | `{ ip: "exact", userAgent: true }` | `ip`: `"exact"` or `"none"`, `userAgent`: `true` or `false` | A warning, and the default |
@@ -828,7 +829,8 @@ interstitial off, `challengingStrategy` included (see
   example on a value that JSON cannot write, such as a bigint)
 
 Each setting in full, below: [`enabled`](#enabled), [`tag`](#tag), [`onSecondVerdict`](#onsecondverdict),
-[`onSessionNotFound`](#onsessionnotfound), [`maxWaitMs`](#maxwaitms), [`statusCode`](#statuscode),
+[`onSessionNotFound`](#onsessionnotfound), [`maxWaitMs`](#maxwaitms), [`sessionRetry`](#sessionretry),
+[`statusCode`](#statuscode),
 [`originalRefererVia`](#originalreferervia), [`binding`](#binding),
 [the page's look](#the-pages-look-logourl-headline-message-lang) and [`logOutcomes`](#logoutcomes).
 
@@ -930,6 +932,17 @@ How long the page waits for the tag, in milliseconds.
 - The Worker accepts the page's mark until `maxWaitMs` plus 70 seconds after the page was served: the cookie's 60
   seconds, plus 10 seconds for the page to arrive. So a long wait does not make the mark expire early.
 - The product spec's target for a flagged visitor: at most 1.5 seconds added, at p75.
+
+##### `sessionRetry`
+
+How the reload asks RTI again when RTI does not know the tag's session yet (see
+[A reload before RTI knows the session](#a-reload-before-rti-knows-the-session)).
+
+- `tries`: how many extra RTI calls, at most. A whole number from 0. `0` turns it off: the first answer decides.
+- `waitMs`: the wait before each extra call, in milliseconds. A whole number from 0.
+- Default `{ tries: 3, waitMs: 700 }`. Give both fields. A wrong value: a warning, and the default.
+- The first RTI call, the waits and the extra calls together get 3.5 seconds, whatever is set here. A try that would
+  not fit is skipped.
 
 ##### `statusCode`
 
@@ -1091,7 +1104,8 @@ the other regions in the background (read in adserver on 2026-11-17). Without he
 `onSessionNotFound`, and the tag's data is not used.
 
 So the Worker asks RTI again. When all of these hold, it waits 700 ms and calls RTI once more with the same payload,
-up to 3 times, and stops at the first answer with a session. It decides on the last answer it got:
+up to 3 times (the defaults of [`sessionRetry`](#sessionretry)), and stops at the first answer with a session. It
+decides on the last answer it got:
 
 1. The request would get the interstitial's decision: a `GET` page load that RTI wants challenged.
 2. It has a valid mark for this page (the reload of the page).
@@ -1108,8 +1122,7 @@ What to know:
 - **The visitor waits** up to that long on the reload (a white tab, the page is gone by then).
 - **RTI gets up to four calls** for that request, all with the same `customId3`. The log line and `x-cheq-rti-result`
   carry the ray id of the last one.
-- The numbers are `waitMs`, `tries` and `deadlineMs` of `SessionRetryService` in
-  [`core/services/session-retry.service.ts`](../core/services/session-retry.service.ts).
+- **You can change it** with [`sessionRetry`](#sessionretry). The 3.5 seconds stay as they are.
 
 #### The interstitial and the CAPTCHA
 
@@ -1373,7 +1386,7 @@ the verdict. A CAPTCHA that the decision leads to keeps its own error handling (
   [The mark cookie](#the-mark-cookie)).
 - **A visitor whose tag is blocked gets the interstitial again,** about once a minute (each time the mark has expired),
   as long as RTI wants their page loads challenged.
-- **Reload too early.** If RTI still has no tag session after the three extra calls, the visitor gets the
+- **Reload too early.** If RTI still has no tag session after the extra calls, the visitor gets the
   no-session action without the tag's verdict (see
   [A reload before RTI knows the session](#a-reload-before-rti-knows-the-session)).
 - **A visitor whose IP or User-Agent changes** between the page and the reload has no valid mark. When RTI has no tag

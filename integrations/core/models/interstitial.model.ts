@@ -12,6 +12,14 @@ export interface ClientBinding {
   userAgent: boolean;
 }
 
+/** How often and how long the reload asks RTI again when RTI does not know the tag's session yet. */
+export interface SessionRetrySettings {
+  /** How many extra RTI calls, at most: a whole number from 0. `0`: no extra call. */
+  tries: number;
+  /** The wait before each extra call, in milliseconds: a whole number from 0. */
+  waitMs: number;
+}
+
 /**
  * `config.interstitial`, as the customer writes it. A GET page load that RTI wants challenged first gets a short CHEQ
  * page: it runs the customer's CHEQ tag and reloads, and RTI then decides a second time with the tag's data.
@@ -74,6 +82,15 @@ export interface InterstitialSettings {
    */
   maxWaitMs?: number;
   /**
+   * The reload can come before RTI knows the tag's new session. Then the request waits `waitMs` and asks RTI again,
+   * up to `tries` times, and stops at the first answer with a session. Default `{ tries: 3, waitMs: 700 }`.
+   * - `tries`: a whole number from 0. `0` turns it off: the first answer decides.
+   * - `waitMs`: a whole number from 0, in milliseconds.
+   * The first RTI call, the waits and the extra calls together get 3.5 seconds, whatever is set here: a try that would
+   * not fit is skipped. Give both fields: a wrong value gets a warning and the default.
+   */
+  sessionRetry?: SessionRetrySettings;
+  /**
    * The HTTP status the interstitial page is sent with: 200, or a whole number from 400 to 599. Default 403.
    * The visitor sees the same page either way; the status tells crawlers, monitors and log tools whether the answer is
    * the page's content (403: it is not). The page is also no-store and noindex. The product spec leaves the status to
@@ -135,6 +152,7 @@ export interface ResolvedInterstitialSettings {
   onSecondVerdict: Action;
   onSessionNotFound: Action;
   maxWaitMs: number;
+  sessionRetry: SessionRetrySettings;
   statusCode: number;
   originalRefererVia: "header" | "cookie";
   binding: ClientBinding;

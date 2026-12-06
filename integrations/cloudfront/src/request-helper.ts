@@ -48,7 +48,8 @@ const RELOAD_OUTCOMES: Partial<Record<Action, string>> = {
 const responseHeaders = new ResponseHeaders();
 
 // Asks RTI again when the reload comes before RTI knows the tag's session (core: SessionRetryService).
-const sessionRetry = new SessionRetryService(config, rtiHelperService, (payload) => rtiService.callRTI(payload));
+const sessionRetry = new SessionRetryService(config, rtiHelperService, (payload) => rtiService.callRTI(payload),
+    interstitialService.settings?.sessionRetry);
 
 // Our answer to the request. `undefined` in its place means: send the request on with the verdict.
 type Answered = { result: CloudFrontRequestResult };

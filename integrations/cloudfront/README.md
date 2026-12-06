@@ -969,6 +969,7 @@ on.
 | `onSecondVerdict` | What a `GET` page load gets when RTI wants it challenged and has found the tag's session | `Action.ALLOW` | `Action.ALLOW`, `Action.BLOCK`, `Action.REDIRECT` or `Action.CHALLENGE` |
 | `onSessionNotFound` | What a `GET` page load with a valid mark gets when RTI wants it challenged and has no tag session | `Action.ALLOW` | the same four |
 | `maxWaitMs` | How long the page waits for the tag before it reloads anyway, in milliseconds | `5000` | a whole number from 1000 to 30000 |
+| `sessionRetry` | How the reload asks RTI again when RTI does not know the tag's session yet, see [A reload before RTI knows the session](#a-reload-before-rti-knows-the-session) | `{ tries: 3, waitMs: 700 }` | `tries`: a whole number from 0 (`0`: off), `waitMs`: a whole number from 0, in milliseconds |
 | `statusCode` | The HTTP status of the page | `403` | `200`, or a whole number from 400 to 599. On origin-request, read [The interstitial on origin-request](#the-interstitial-on-origin-request) |
 | `originalRefererVia` | How the original Referer is delivered after the reload | `"header"` | `"header"` (`x-cheq-original-referer`) or `"cookie"` (`_cq_ref`) |
 | `binding` | Which client a mark belongs to | `{ ip: "exact", userAgent: true }` | `ip`: `"exact"` or `"none"`, `userAgent`: `true` or `false`. The IP is `request.clientIp`, as for the CAPTCHA's [session binding](#session-binding) |
@@ -1027,7 +1028,8 @@ answered `sessionFound: false` on every reload, 0.7 to 1.1 seconds after the pag
 seconds after it. Without help, such a reload gets `onSessionNotFound`, and the tag's data is not used.
 
 So the Lambda asks RTI again. When all of these hold, it waits 700 ms and calls RTI once more with the same payload,
-up to 3 times, and stops at the first answer with a session. It decides on the last answer it got:
+up to 3 times (the defaults of `sessionRetry`), and stops at the first answer with a session. It decides on the last
+answer it got:
 
 1. The request would get the interstitial's decision: a `GET` page load that RTI wants challenged.
 2. It has a valid mark for this page (the reload of the page).
@@ -1048,8 +1050,8 @@ What to know:
 - **Measured** on the dev distribution (2026-12-03, one place, viewer-request, fresh cookies each run). With three
   tries of 700 ms, RTI had the session in 20 of 20 runs: at the first call in 1, at try 1 in 8, at try 2 in 9, at
   try 3 in 2. Before that, with one extra call after 1 second, it still had none in 5 of 25 runs.
-- The numbers are `waitMs`, `tries` and `deadlineMs` of `SessionRetryService` in
-  [`core/services/session-retry.service.ts`](../core/services/session-retry.service.ts).
+- **You can change it** with `sessionRetry: { tries, waitMs }` in the `interstitial` block. `tries: 0` turns it off:
+  the first answer decides. The 3.5 seconds stay as they are, so a try that would not fit is skipped.
 
 ### The interstitial and the CAPTCHA
 
@@ -1223,7 +1225,7 @@ extra there. On origin-request, check these first:
   site that RTI wants challenged,** not only on the page that showed the interstitial.
 - **A visitor whose tag is blocked gets the interstitial again,** about once a minute (each time the mark has expired),
   as long as RTI wants their page loads challenged.
-- **Reload too early.** If RTI still has no tag session after the three extra calls, the visitor gets the
+- **Reload too early.** If RTI still has no tag session after the extra calls, the visitor gets the
   no-session action without the tag's verdict (see
   [A reload before RTI knows the session](#a-reload-before-rti-knows-the-session)).
 - **A visitor whose IP or User-Agent changes** between the page and the reload has no valid mark. When RTI has no tag

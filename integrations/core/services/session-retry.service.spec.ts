@@ -7,7 +7,7 @@ import { Mode } from '../models/mode.model';
 import { Action } from '../models/action.model';
 import { ActionStrategy } from '../models/action-strategy.model';
 import type { Config } from '../models/config.interface';
-import type { ValidMark } from '../models/interstitial.model';
+import type { SessionRetrySettings, ValidMark } from '../models/interstitial.model';
 import type { RTIRequest } from '../models/rti-request.model';
 import type { RTIResponse } from '../models/rti-response.model';
 
@@ -24,14 +24,17 @@ const PAYLOAD = { tagHash: 't', apiKey: 'k' } as RTIRequest;
 const PAGE = { method: 'GET', path: '/sofas', pageLoad: true };
 const MARK: ValidMark = { firstRayId: 'ray-1', forThisPage: true };
 
+// The shipped setting: interstitial.sessionRetry.
+const SHIPPED: SessionRetrySettings = { tries: 3, waitMs: 700 };
+
 // A retry over a fake RTI and a fake pause that does not wait.
-const build = (config: Partial<Config> = {}) => {
+const build = (config: Partial<Config> = {}, settings: SessionRetrySettings | undefined = SHIPPED) => {
   const fullConfig = { mode: Mode.BLOCKING, apiKey: 'k', tagHash: 't', ...config } as Config;
   const callRTI = vi.fn<(payload: RTIRequest) => Promise<RTIResponse>>();
   const wait = vi.fn<(ms: number) => Promise<void>>().mockResolvedValue(undefined);
   const within = vi.fn((_ms: number, work: Promise<unknown>) => work);
   const onError = vi.fn();
-  const retry = new SessionRetryService(fullConfig, new RTIHelperService(fullConfig), callRTI, { wait, within } as unknown as Pause);
+  const retry = new SessionRetryService(fullConfig, new RTIHelperService(fullConfig), callRTI, settings, { wait, within } as unknown as Pause);
   return { retry, callRTI, wait, within, onError };
 };
 
@@ -60,6 +63,18 @@ describe('SessionRetryService.isReloadBeforeSession', () => {
     expect(retry.isReloadBeforeSession(strategy, mark, pvid, response)).toBe(false);
   });
 
+  test('false with tries 0', () => {
+    const { retry } = build({}, { tries: 0, waitMs: 700 });
+    expect(retry.isReloadBeforeSession(ActionStrategy.INTERSTITIAL, MARK, 'pv2', answer(false))).toBe(false);
+  });
+
+  test('false without settings (the interstitial is off): no tries', () => {
+    const config = {} as Config;
+    const retry = new SessionRetryService(config, new RTIHelperService(config), vi.fn(), undefined);
+    expect(retry.isReloadBeforeSession(ActionStrategy.INTERSTITIAL, MARK, 'pv2', answer(false))).toBe(false);
+    expect([retry.tries, retry.waitMs]).toEqual([0, 0]);
+  });
+
   test('true when RTI gives no metadata', () => {
     const response = { ...answer(false), metadata: undefined } as unknown as RTIResponse;
     expect(retry.isReloadBeforeSession(ActionStrategy.INTERSTITIAL, MARK, 'pv2', response)).toBe(true);
@@ -67,9 +82,49 @@ describe('SessionRetryService.isReloadBeforeSession', () => {
 });
 
 describe('SessionRetryService.askAgain', () => {
-  test('3 tries, 700 ms apart, inside 3.5 seconds', () => {
-    const { retry } = build();
-    expect([retry.tries, retry.waitMs, retry.deadlineMs]).toEqual([3, 700, 3500]);
+  test('takes tries and waitMs from the settings, and always stays inside 3.5 seconds', () => {
+    const { retry } = build({}, { tries: 5, waitMs: 2000 });
+    expect([retry.tries, retry.waitMs, retry.deadlineMs]).toEqual([5, 2000, 3500]);
+  });
+
+  test('with { tries: 1, waitMs: 300 }: one wait of 300 ms and one call, also when RTI has no session', async () => {
+    // Arrange
+    const { retry, callRTI, wait } = build({}, { tries: 1, waitMs: 300 });
+    callRTI.mockResolvedValue(answer(false));
+
+    // Act
+    const later = await retry.askAgain(PAYLOAD, PAGE, 100, vi.fn());
+
+    // Assert
+    expect(later?.rtiResponse.metadata?.sessionFound).toBe(false);
+    expect(wait.mock.calls).toEqual([[300]]);
+    expect(callRTI).toHaveBeenCalledOnce();
+  });
+
+  test('a waitMs longer than the 3.5 seconds: no try fits, so no wait and no call', async () => {
+    // Arrange
+    const { retry, callRTI, wait } = build({}, { tries: 3, waitMs: 10000 });
+
+    // Act
+    const later = await retry.askAgain(PAYLOAD, PAGE, 100, vi.fn());
+
+    // Assert
+    expect(later).toBeUndefined();
+    expect(wait).not.toHaveBeenCalled();
+    expect(callRTI).not.toHaveBeenCalled();
+  });
+
+  test('with tries 0: no wait, no call and no answer', async () => {
+    // Arrange
+    const { retry, callRTI, wait } = build({}, { tries: 0, waitMs: 700 });
+
+    // Act
+    const later = await retry.askAgain(PAYLOAD, PAGE, 100, vi.fn());
+
+    // Assert
+    expect(later).toBeUndefined();
+    expect(wait).not.toHaveBeenCalled();
+    expect(callRTI).not.toHaveBeenCalled();
   });
 
   test('RTI has the session at the first extra call: one wait, one call with the same payload', async () => {
@@ -282,7 +337,7 @@ describe('SessionRetryService.askAgain', () => {
     vi.useFakeTimers();
     const config = { mode: Mode.BLOCKING, apiKey: 'k', tagHash: 't' } as Config;
     const callRTI = vi.fn<(payload: RTIRequest) => Promise<RTIResponse>>().mockResolvedValue(answer(true));
-    const retry = new SessionRetryService(config, new RTIHelperService(config), callRTI);
+    const retry = new SessionRetryService(config, new RTIHelperService(config), callRTI, SHIPPED);
 
     // Act
     const asking = retry.askAgain(PAYLOAD, PAGE, 100, vi.fn());

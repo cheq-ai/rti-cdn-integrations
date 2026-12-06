@@ -326,6 +326,7 @@ describe('InterstitialService settings', () => {
     onSecondVerdict: Action.ALLOW,
     onSessionNotFound: Action.ALLOW,
     maxWaitMs: 5000,
+    sessionRetry: { tries: 3, waitMs: 700 },
     statusCode: 403,
     originalRefererVia: 'header',
     binding: { ip: 'exact', userAgent: true },
@@ -341,6 +342,7 @@ describe('InterstitialService settings', () => {
     onSecondVerdict: ['an Action', 'Action.ALLOW'],
     onSessionNotFound: ['an Action', 'Action.ALLOW'],
     maxWaitMs: ['a whole number from 1000 to 30000', '5000'],
+    sessionRetry: ['{ tries: a whole number from 0, waitMs: a whole number from 0 }', '{"tries":3,"waitMs":700}'],
     statusCode: ['200 or a whole number from 400 to 599', '403'],
     originalRefererVia: ['"header" or "cookie"', '"header"'],
     binding: ['{ ip: "exact" or "none", userAgent: true or false }', '{"ip":"exact","userAgent":true}'],
@@ -507,6 +509,7 @@ describe('InterstitialService settings', () => {
       onSecondVerdict: Action.BLOCK,
       onSessionNotFound: Action.CHALLENGE,
       maxWaitMs: 1000,
+      sessionRetry: { tries: 1, waitMs: 300 },
       statusCode: 200,
       originalRefererVia: 'cookie',
       binding: { ip: 'none', userAgent: false },
@@ -527,6 +530,7 @@ describe('InterstitialService settings', () => {
       onSecondVerdict: Action.BLOCK,
       onSessionNotFound: Action.CHALLENGE,
       maxWaitMs: 1000,
+      sessionRetry: { tries: 1, waitMs: 300 },
       statusCode: 200,
       originalRefererVia: 'cookie',
       binding: { ip: 'none', userAgent: false },
@@ -547,6 +551,8 @@ describe('InterstitialService settings', () => {
     ['onSessionNotFound', Action.REDIRECT],
     ['maxWaitMs', 1000],
     ['maxWaitMs', 30000],
+    ['sessionRetry', { tries: 0, waitMs: 0 }],
+    ['sessionRetry', { tries: 50, waitMs: 10000 }],
     ['statusCode', 200],
     ['statusCode', 400],
     ['statusCode', 599],
@@ -608,6 +614,18 @@ describe('InterstitialService settings', () => {
     ]);
   });
 
+  test('keeps only tries and waitMs of sessionRetry, in an object of its own', () => {
+    // Arrange
+    const sessionRetry = { tries: 2, waitMs: 500, extra: 1 };
+
+    // Act
+    const { service } = build({ ...ON, sessionRetry });
+
+    // Assert
+    expect(service.settings?.sessionRetry).toEqual({ tries: 2, waitMs: 500 });
+    expect(service.settings?.sessionRetry).not.toBe(sessionRetry);
+  });
+
   test('keeps only ip and userAgent of binding, in an object of its own', () => {
     // Arrange
     const binding = { ip: 'none', userAgent: false, extra: 1 };
@@ -663,6 +681,15 @@ describe('InterstitialService settings', () => {
     ['maxWaitMs', 30001],
     ['maxWaitMs', 1500.5],
     ['maxWaitMs', '5000'],
+    ['sessionRetry', { tries: -1, waitMs: 700 }],
+    ['sessionRetry', { tries: 1.5, waitMs: 700 }],
+    ['sessionRetry', { tries: 3, waitMs: -1 }],
+    ['sessionRetry', { tries: 3, waitMs: 700.5 }],
+    ['sessionRetry', { tries: 3 }],
+    ['sessionRetry', { waitMs: 700 }],
+    ['sessionRetry', { tries: '3', waitMs: 700 }],
+    ['sessionRetry', 3],
+    ['sessionRetry', null],
     ['statusCode', 201],
     ['statusCode', 302],
     ['statusCode', 399],
@@ -720,6 +747,7 @@ describe('InterstitialService settings', () => {
       onSecondVerdict: 'BLOCK',
       onSessionNotFound: 9,
       maxWaitMs: 1,
+      sessionRetry: {},
       statusCode: 302,
       originalRefererVia: 'url',
       binding: {},
@@ -740,6 +768,7 @@ describe('InterstitialService settings', () => {
       'interstitial.onSecondVerdict: "BLOCK" is not an Action, using Action.ALLOW',
       'interstitial.onSessionNotFound: 9 is not an Action, using Action.ALLOW',
       'interstitial.maxWaitMs: 1 is not a whole number from 1000 to 30000, using 5000',
+      'interstitial.sessionRetry: {} is not { tries: a whole number from 0, waitMs: a whole number from 0 }, using {"tries":3,"waitMs":700}',
       'interstitial.statusCode: 302 is not 200 or a whole number from 400 to 599, using 403',
       'interstitial.originalRefererVia: "url" is not "header" or "cookie", using "header"',
       'interstitial.binding: {} is not { ip: "exact" or "none", userAgent: true or false }, using {"ip":"exact","userAgent":true}',
@@ -794,7 +823,7 @@ describe('InterstitialService settings', () => {
     expect(Object.isFrozen(service.problems)).toBe(true);
   });
 
-  test('freezes the settings, their tag attributes, each pair of them and their binding', () => {
+  test('freezes the settings, their tag attributes, each pair of them, their binding and their sessionRetry', () => {
     // Act
     const { service } = build({ ...ON, binding: { ip: 'none', userAgent: false } });
 
@@ -805,6 +834,7 @@ describe('InterstitialService settings', () => {
     expect(settings.tagAttributes.length).toBeGreaterThan(0);
     expect(settings.tagAttributes.every(pair => Object.isFrozen(pair))).toBe(true);
     expect(Object.isFrozen(settings.binding)).toBe(true);
+    expect(Object.isFrozen(settings.sessionRetry)).toBe(true);
   });
 
   test.each([
