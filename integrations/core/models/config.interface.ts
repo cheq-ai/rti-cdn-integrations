@@ -89,7 +89,7 @@ export interface Config {
    * 
    * {@link ActionStrategy.CAPTCHA| Captcha} will trigger captcha function if configured.
    *
-   * While the interstitial is on ({@link Config.interstitial}, Cloudflare only for now), it is not used for a GET page
+   * While the interstitial is on ({@link Config.interstitial}, Cloudflare and CloudFront), it is not used for a GET page
    * load that RTI wants challenged. A rule of {@link Config.actionOnSuspicious} that covers such a request still
    * decides, and its `Action.CHALLENGE` means the interstitial. Otherwise the interstitial decides (see
    * {@link InterstitialSettings}), and `Action.CHALLENGE` in its `onSecondVerdict` or `onSessionNotFound` means the
@@ -131,7 +131,7 @@ export interface Config {
    * The passive interstitial: a page load that RTI wants challenged first gets a short CHEQ page, which runs the
    * customer's CHEQ tag and reloads, and RTI then decides a second time with the tag's data. Left out: no interstitial.
    * See {@link InterstitialSettings}.
-   * Cloudflare only for now: the other CDNs do not read it.
+   * Cloudflare and CloudFront read it: the other CDNs do not.
    */
   interstitial?: InterstitialSettings;
 

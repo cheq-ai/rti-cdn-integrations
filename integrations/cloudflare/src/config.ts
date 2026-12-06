@@ -240,7 +240,7 @@ export const config: CloudflareConfig = {
 
     // Every setting below is explained in full in the README ("Interstitial", "Settings"); hover a setting's name for
     // a summary.
-    // The passive interstitial, Cloudflare only for now (see "Interstitial" in the README): a page load that RTI wants
+    // The passive interstitial (see "Interstitial" in the README): a page load that RTI wants
     // challenged first gets a short CHEQ page, which runs your CHEQ tag and reloads; RTI then decides again with the
     // tag's data. Off until tag is set: paste the whole tag line from the CHEQ console. The tag needs its option ck4
     // (read in CHEQ's tag code on 2026-11-17, see the README).
@@ -250,6 +250,7 @@ export const config: CloudflareConfig = {
         onSecondVerdict: Action.ALLOW,       // suspicious, and RTI has the tag's session (on the reload, or the tag ran on an earlier page): ALLOW, BLOCK, REDIRECT or CHALLENGE (the CAPTCHA)
         onSessionNotFound: Action.ALLOW,     // suspicious again, with a valid mark, and RTI has no tag session: the same four
         maxWaitMs: 5000,                     // how long the page waits for the tag before it reloads anyway
+        rtiSessionRetry: { tries: 6, waitMs: 350 }, // the reload came before RTI knows the tag's session: ask RTI again, up to `tries` times, `waitMs` apart (tries 0: off)
         // statusCode, 403 or 503. A visitor sees the same page with either, so the choice matters only for a search
         // crawler that gets this page. A crawler is expected to get a benign verdict from RTI, and so no page (README,
         // "Interstitial"). If one gets the page anyway, this is what Google does with the status ("How HTTP status

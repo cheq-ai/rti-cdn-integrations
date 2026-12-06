@@ -4,12 +4,20 @@ import { Action } from "./action.model";
 /** Which client a mark of the interstitial belongs to. The same shape and default as the CAPTCHA's `sessionBinding`. */
 export interface ClientBinding {
   /**
-   * `"exact"`: the mark is valid only from the same client IP address (on Cloudflare `CF-Connecting-IP`). `"none"`:
-   * from any IP address.
+   * `"exact"`: the mark is valid only from the same client IP address (on Cloudflare `CF-Connecting-IP`, on
+   * CloudFront `request.clientIp`). `"none"`: from any IP address.
    */
   ip: "exact" | "none";
   /** `true`: the mark is valid only with the same User-Agent. `false`: with any User-Agent. */
   userAgent: boolean;
+}
+
+/** How often and how long the reload asks RTI again when RTI does not know the tag's session yet. */
+export interface RTISessionRetrySettings {
+  /** How many extra RTI calls, at most: a whole number from 0. `0`: no extra call. */
+  tries: number;
+  /** The wait before each extra call, in milliseconds: a whole number from 0. */
+  waitMs: number;
 }
 
 /**
@@ -74,6 +82,15 @@ export interface InterstitialSettings {
    */
   maxWaitMs?: number;
   /**
+   * The reload can come before RTI knows the tag's new session. Then the request waits `waitMs` and asks RTI again,
+   * up to `tries` times, and stops at the first answer with a session. Default `{ tries: 6, waitMs: 350 }`.
+   * - `tries`: a whole number from 0. `0` turns it off: the first answer decides.
+   * - `waitMs`: a whole number from 0, in milliseconds.
+   * The first RTI call, the waits and the extra calls together get 3.5 seconds, whatever is set here: a try that would
+   * not fit is skipped. Give both fields: a wrong value gets a warning and the default.
+   */
+  rtiSessionRetry?: RTISessionRetrySettings;
+  /**
    * The HTTP status the interstitial page is sent with: 200, or a whole number from 400 to 599. Default 403.
    * The visitor sees the same page either way; the status tells crawlers, monitors and log tools whether the answer is
    * the page's content (403: it is not). The page is also no-store and noindex. The product spec leaves the status to
@@ -135,6 +152,7 @@ export interface ResolvedInterstitialSettings {
   onSecondVerdict: Action;
   onSessionNotFound: Action;
   maxWaitMs: number;
+  rtiSessionRetry: RTISessionRetrySettings;
   statusCode: number;
   originalRefererVia: "header" | "cookie";
   binding: ClientBinding;

@@ -135,7 +135,9 @@ export const config: CloudfrontConfig = {
     // By default we use ActionStrategy.CAPTCHA but you can set it to REDIRECT or ACCESS_DENIED as well, but make sure to implement the relevant functions and configurations for each strategy
     //challengingStrategy: ActionStrategy.CAPTCHA,
 
-    // The redirect url when decision was made to redirect the traffic
+    // The redirect url when decision was made to redirect the traffic. Set it whenever a setting can redirect:
+    // blockingStrategy or challengingStrategy set to REDIRECT, Action.REDIRECT in actionOnSuspicious or in the
+    // interstitial's onSecondVerdict / onSessionNotFound, redirectReasons, or redirectTTCodes.
     //redirectLocation: 'https://www.cheq.ai/',
 
     challenge: turnstileChallenge.challenge,
@@ -174,7 +176,8 @@ export const config: CloudfrontConfig = {
     // Which request gets the CAPTCHA page when RTI says CHALLENGE (see "Which request gets a page" in the README):
     //   1. A rule below that matches the path and covers the method decides (a rule without methods covers only the
     //      methods with a body).
-    //   2. Else a page load (a GET for a document) gets the CAPTCHA page.
+    //   2. Else a page load (a GET for a document) gets the CAPTCHA page. While the interstitial below is on, a GET
+    //      page load gets the interstitial page instead, also for a rule's Action.CHALLENGE.
     //   3. Else the method's default below decides (a method not listed is ALLOW).
     // So a page load gets the CAPTCHA page unless a rule covers it. Set GET and HEAD below to Action.CHALLENGE to give
     // every GET and HEAD that no rule covers the CAPTCHA page, as before this version.
@@ -199,11 +202,40 @@ export const config: CloudfrontConfig = {
         // Per path (regex, like ignorePaths) and method. The first matching rule wins over the defaults above.
         // Every rule needs a path, written as a string ('^/login$', not /^\/login$/): a rule without one matches EVERY
         // path. Keep this exact shape (see "actionOnSuspicious" in the README).
+        //
+        // GET addresses that a program calls (a mobile app, a partner's server, a monitoring tool): give them a rule with
+        // Action.ALLOW, like the '^/api/' example below. A program often sends neither Sec-Fetch-Dest nor Accept, so its
+        // GET counts as a page load, and it would get a page (the CAPTCHA or the interstitial) in place of its data.
+        // Name GET in the rule: a rule without `methods` covers only the methods with a body.
         rules: [
             // { path: '^/login$', methods: ['POST'], action: Action.CHALLENGE },
+            // { path: '^/api/', methods: ['GET'], action: Action.ALLOW }, // GET calls of an app or a server
         ],
     },
-        
+
+    // Every setting below is explained in the README ("Interstitial", "Settings"); hover a setting's name for a summary.
+    // The passive interstitial: a page load that RTI wants challenged first gets a short CHEQ page, which runs your CHEQ
+    // tag and reloads; RTI then decides again with the tag's data. Off until tag is set: paste the whole tag line from
+    // the CHEQ console. The tag needs its option ck4 (see the README).
+    // On the origin-request trigger, read "The interstitial on origin-request" in the README first: CloudFront can keep
+    // the page in its cache for a few seconds.
+    interstitial: {
+        enabled: true,                       // false: "Standard mode", a challenge gets the CAPTCHA (if set) as before
+        tag: "REPLACE_ME",                   // '<script async src="https://…/i/<tagHash>.js" data-ch="…" class="ct_clicktrue_…" data-jsonp="…"></script>'
+        onSecondVerdict: Action.ALLOW,       // suspicious, and RTI has the tag's session (on the reload, or the tag ran on an earlier page): ALLOW, BLOCK, REDIRECT or CHALLENGE (the CAPTCHA)
+        onSessionNotFound: Action.ALLOW,     // suspicious again, with a valid mark, and RTI has no tag session: the same four
+        maxWaitMs: 5000,                     // how long the page waits for the tag before it reloads anyway
+        rtiSessionRetry: { tries: 6, waitMs: 350 }, // the reload came before RTI knows the tag's session: ask RTI again, up to `tries` times, `waitMs` apart (tries 0: off)
+        statusCode: 403,                     // the status of the interstitial page: 200, or 400 to 599 (README: 403 or 503, and what CloudFront caches)
+        originalRefererVia: "header",        // as the CAPTCHA: "header" (x-cheq-original-referer) or "cookie" (_cq_ref)
+        binding: { ip: "exact", userAgent: true }, // which client a mark belongs to, as the CAPTCHA's sessionBinding
+        // logoUrl: "https://www.example.com/logo.svg",
+        // headline: "Checking your browser",
+        // message: "This usually takes about a second.",
+        // lang: "en",
+        logOutcomes: true,                   // one line per interstitial decision to the RTI logger (the handler waits for it)
+    },
+
     timeout: 2000,
     debug: false, // Set to true to enable debug logging, false for production
     telemetry: false,
