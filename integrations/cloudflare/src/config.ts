@@ -141,7 +141,7 @@ export const config: CloudflareConfig = {
     //blockingStrategy: ActionStrategy.ACCESS_DENIED, 
     
     // By default we use ActionStrategy.CAPTCHA but you can set it to REDIRECT or ACCESS_DENIED as well, but make sure to implement the relevant functions and configurations for each strategy
-    //challengingStrategy: ActionStrategy.CAPTCHA
+    //challengingStrategy: ActionStrategy.CAPTCHA,
 
     // The redirect url when decision was made to redirect the traffic: your own page for these visitors (for
     // blockingStrategy: REDIRECT it is your block URL).

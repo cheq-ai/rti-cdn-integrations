@@ -19,6 +19,13 @@ export interface RetriedRequest {
   pageLoad: boolean;
   /** When the CDN started on the RTI call (Date.now()). The 3.5 seconds count from here. */
   startedAt: number;
+  /**
+   * True when an extra call cannot change what the visitor gets, so none is made. Both come back to the same page within
+   * the mark's 60 seconds: a reply to the challenge page (config.challenge answers it whatever RTI says), and the page
+   * after a solved challenge (the visitor's session lets them through whatever RTI says about the tag's session, when
+   * the settings allow it). Asked only when an extra call would be made. It must not throw.
+   */
+  skipRetry?: () => boolean | Promise<boolean>;
 }
 
 /**
@@ -50,12 +57,13 @@ export class RTISessionRetryService {
    * Calls RTI. If this is the reload of the interstitial page and RTI has no tag session yet, asks RTI again and gives
    * the last answer. Otherwise gives the first answer. An error of the first call is thrown, as from the RTI service.
    * @param payload the payload. An extra call sends the same one.
-   * @param request the mark, method, path, whether it is a page load, and the start time
+   * @param request the mark, method, path, whether it is a page load, the start time, and whether an extra call could
+   * change anything
    * @param onError gets an error of an extra call. No more tries are made after it, and the last good answer is given.
    */
   async callRTI(payload: RTIRequest, request: RetriedRequest, onError: (e: unknown) => void | Promise<void>): Promise<RTIResponse> {
     const first = await this.#rtiService.callRTI(payload);
-    if (!this.#isRetryNeeded(first, request)) {
+    if (!this.#isRetryNeeded(first, request) || await request.skipRetry?.() === true) {
       return first;
     }
     return (await this.#askAgain(payload, request, onError)) ?? first;

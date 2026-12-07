@@ -1243,6 +1243,99 @@ describe('a reload that comes before RTI knows the tag session (up to 6 more RTI
         expect(mocks.callRTI).toHaveBeenCalledTimes(2);
     });
 
+    it('no wait and no extra call for a reply to the CAPTCHA page: config.challenge answers it at once', async () => {
+        // Arrange: the CAPTCHA came after the interstitial (onSessionNotFound: CHALLENGE). Its form goes back to the same
+        // page within the mark's 60 seconds, so the reply carries the mark for this page. config.challenge answers a reply
+        // whatever RTI says, so asking RTI again would only make the visitor wait.
+        const challenge = captchaPage();
+        const isChallengeResponse = vi.fn((request: CloudFrontRequest) => request.querystring.includes('cf-turnstile-response='));
+        const { handle, RequestType } = await loadHandler({
+            ...interstitial({ onSessionNotFound: Action.CHALLENGE }),
+            challenge,
+            isChallengeResponse,
+        });
+        const mark = await markFromPage(handle, RequestType.VIEWER_REQUEST);
+        isChallengeResponse.mockClear();
+        mocks.callRTI.mockResolvedValue(reloadAnswer(false));
+        const event = reload(mark, {}, { querystring: 'original_url=%2Fsofas%3Fgclid%3Dabc&cf-turnstile-response=tok' });
+
+        // Act
+        const result = await handle(event, RequestType.VIEWER_REQUEST);
+
+        // Assert
+        expect(result).toBe(CAPTCHA_PAGE);
+        expect(challenge).toHaveBeenCalledOnce();
+        expect(mocks.pauseWait).not.toHaveBeenCalled();
+        expect(mocks.callRTI).toHaveBeenCalledTimes(2);
+        // Asked by the retry, and the reply check gets the same answer.
+        expect(isChallengeResponse).toHaveBeenCalledOnce();
+        // Only the retry is skipped: the mark still counts for the payload.
+        expect(rtiPayload(1).customId3).toBe('interstitial:ray-1');
+    });
+
+    describe('a visitor who already passed the CAPTCHA (validateChallenge gives true), like the page after a solved one', () => {
+        // The CAPTCHA came after the interstitial: the 302 after the solve goes back to the same page within the mark's
+        // 60 seconds, with the session cookie.
+        const passedCaptcha = (onSessionNotFound: Action, validateChallenge: NonNullable<CloudfrontConfig['validateChallenge']>) => loadHandler({
+            ...interstitial({ onSessionNotFound }),
+            challenge: captchaPage(),
+            validateChallenge,
+            isChallengeResponse: (request: CloudFrontRequest) => request.querystring.includes('cf-turnstile-response='),
+        });
+
+        it('no wait and no extra call when the visitor is let through either way (onSessionNotFound CHALLENGE, which the session waives): forwarded with the first answer', async () => {
+            // Arrange
+            const validateChallenge = vi.fn(async () => true);
+            const { handle, RequestType } = await passedCaptcha(Action.CHALLENGE, validateChallenge);
+            const mark = await markFromPage(handle, RequestType.VIEWER_REQUEST);
+            mocks.callRTI.mockResolvedValue(reloadAnswer(false));
+            const event = reload(mark);
+
+            // Act
+            const result = await handle(event, RequestType.VIEWER_REQUEST);
+
+            // Assert
+            expectForwardedWithVerdict(result, event);
+            expect(mocks.pauseWait).not.toHaveBeenCalled();
+            expect(mocks.callRTI).toHaveBeenCalledTimes(2);
+            expect(header(requestOf(event), 'x-cheq-rti-result')).toContain('"rayId":"ray-2"');
+        });
+
+        it('asks again when the visitor could get another answer (onSessionNotFound BLOCK), without asking for the session', async () => {
+            // Arrange
+            const validateChallenge = vi.fn(async () => true);
+            const { handle, RequestType } = await passedCaptcha(Action.BLOCK, validateChallenge);
+            const mark = await markFromPage(handle, RequestType.VIEWER_REQUEST);
+            mocks.callRTI.mockResolvedValue(reloadAnswer(false));
+
+            // Act
+            await handle(reload(mark), RequestType.VIEWER_REQUEST);
+
+            // Assert
+            expect(mocks.pauseWait).toHaveBeenCalledTimes(6);
+            expect(validateChallenge).not.toHaveBeenCalled();
+        });
+
+        it('a validateChallenge that throws: the error is logged as an interstitial error, and RTI is asked again as before', async () => {
+            // Arrange: only the retry's check throws; the CAPTCHA's own check after it gives false
+            expectError = true;
+            const validateChallenge = vi.fn<NonNullable<CloudfrontConfig['validateChallenge']>>()
+                .mockRejectedValueOnce(new Error('session check failed'))
+                .mockResolvedValue(false);
+            const { handle, RequestType } = await passedCaptcha(Action.CHALLENGE, validateChallenge);
+            const mark = await markFromPage(handle, RequestType.VIEWER_REQUEST);
+            mocks.callRTI.mockResolvedValue(reloadAnswer(false));
+
+            // Act
+            const result = await handle(reload(mark), RequestType.VIEWER_REQUEST);
+
+            // Assert
+            expect(result).toBe(CAPTCHA_PAGE);
+            expect(mocks.pauseWait).toHaveBeenCalledTimes(6);
+            expect(mocks.loggerError).toHaveBeenCalledWith("Interstitial error handling request 'req-cf2': session check failed");
+        });
+    });
+
     it('asks again also when the tag wrote no _cq_pvid', async () => {
         // Arrange
         const { handle, RequestType } = await loadHandler();
