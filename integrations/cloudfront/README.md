@@ -231,9 +231,14 @@ integrations/core/                     # Shared library (bundled by esbuild at b
 ### 1. Install dependencies
 
 ```bash
-cd integrations/cloudfront
+cd integrations/core
+npm install
+cd ../cloudfront
 npm install
 ```
+
+Install `integrations/core` first: the tests of `integrations/cloudfront` use packages that only `npm install` in
+`integrations/core` installs. Without them, `npm test` fails with `Cannot find module 'vitest'`.
 
 ### 2. Configure
 
@@ -1034,6 +1039,10 @@ answer it got:
 1. The request would get the interstitial's decision: a `GET` page load that RTI wants challenged.
 2. It has a valid mark for this page (the reload of the page).
 3. RTI found no tag session (`sessionFound` is not `true`).
+4. It is not a reply to the challenge page (`isChallengeResponse`): `challenge` answers a reply whatever RTI says.
+5. The visitor has no valid CAPTCHA session (`validateChallenge`), or `onSessionNotFound` or `onSecondVerdict` is
+   `Action.BLOCK` or `Action.REDIRECT`. Otherwise both let the visitor through, and asking again changes nothing: this
+   covers the page after a solved CAPTCHA.
 
 What to know:
 

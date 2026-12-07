@@ -843,6 +843,13 @@ describe('challenge', () => {
         expect(result.headers['set-cookie'][0].value).toContain('Max-Age=300');
     });
 
+    it('the 302 after a solved CAPTCHA is not kept by a cache: Cache-Control no-store, like every answer the Lambda makes', async () => {
+        stubSiteverify(true);
+        const result = await challenge(buildTurnstileRequest(solvedQuery), buildRTIResponse()) as any;
+        expect(result.status).toBe('302');
+        expect(result.headers['cache-control']).toEqual([{ key: 'Cache-Control', value: 'no-store, no-cache, must-revalidate' }]);
+    });
+
     it('sets the session cookie with exactly Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=<ttl>', async () => {
         stubSiteverify(true);
         const result = await challenge(buildTurnstileRequest(solvedQuery), buildRTIResponse('ray-123')) as any;

@@ -903,6 +903,34 @@ describe('InterstitialService.decide', () => {
   });
 });
 
+describe('InterstitialService.forwardsSessionHolders', () => {
+  // A visitor with a valid CAPTCHA session is let through by ALLOW, and by CHALLENGE, which the session waives.
+  test.each([
+    ['ALLOW and ALLOW (as shipped)', Action.ALLOW, Action.ALLOW, true],
+    ['CHALLENGE and ALLOW', Action.CHALLENGE, Action.ALLOW, true],
+    ['ALLOW and CHALLENGE', Action.ALLOW, Action.CHALLENGE, true],
+    ['CHALLENGE and CHALLENGE', Action.CHALLENGE, Action.CHALLENGE, true],
+    ['BLOCK when no session is found', Action.BLOCK, Action.ALLOW, false],
+    ['REDIRECT when no session is found', Action.REDIRECT, Action.ALLOW, false],
+    ['BLOCK on the second verdict', Action.CHALLENGE, Action.BLOCK, false],
+    ['REDIRECT on the second verdict', Action.CHALLENGE, Action.REDIRECT, false],
+  ])('onSessionNotFound and onSecondVerdict %s: %s', (_, onSessionNotFound, onSecondVerdict, expected) => {
+    // Arrange
+    const { service } = build({ enabled: true, tag: CONSOLE_LINE, onSessionNotFound, onSecondVerdict });
+
+    // Act & Assert
+    expect(service.forwardsSessionHolders()).toBe(expected);
+  });
+
+  test('gives false while the interstitial is off', () => {
+    // Arrange
+    const { service } = build({ enabled: false });
+
+    // Act & Assert
+    expect(service.forwardsSessionHolders()).toBe(false);
+  });
+});
+
 describe('InterstitialService.page', () => {
   beforeEach(() => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);

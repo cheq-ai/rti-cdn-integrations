@@ -117,6 +117,54 @@ describe('RTISessionRetryService.callRTI: when it asks again', () => {
   });
 
   test.each([
+    ['true', () => true],
+    ['a Promise of true', async () => true],
+  ])('gives the first answer, with no wait and no extra call, when skipRetry gives %s (a reply to the challenge page, or the page after a solved one)', async (_, skipRetry) => {
+    // Arrange
+    const { retry, callRTI } = build();
+    callRTI.mockResolvedValueOnce(EARLY);
+
+    // Act
+    const result = await retry.callRTI(PAYLOAD, reload({ skipRetry }), vi.fn());
+
+    // Assert
+    expect(result).toBe(EARLY);
+    expect(mocks.wait).not.toHaveBeenCalled();
+    expect(callRTI).toHaveBeenCalledOnce();
+  });
+
+  test('asks again when skipRetry gives false', async () => {
+    // Arrange
+    const { retry, callRTI } = build();
+    const found = answer(true, { rayId: 'ray-3' });
+    callRTI.mockResolvedValueOnce(EARLY).mockResolvedValueOnce(found);
+
+    // Act
+    const result = await retry.callRTI(PAYLOAD, reload({ skipRetry: () => false }), vi.fn());
+
+    // Assert
+    expect(result).toBe(found);
+    expect(callRTI).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([
+    ['RTI has the session', {}, answer(true)],
+    ['there is no mark', { mark: undefined }, EARLY],
+    ['RTI says malicious', {}, answer(false, { verdict: 'malicious' })],
+  ])('does not call skipRetry when it would not ask again anyway: %s', async (_, overrides: Partial<RetriedRequest>, firstAnswer) => {
+    // Arrange
+    const { retry, callRTI } = build();
+    const skipRetry = vi.fn(() => true);
+    callRTI.mockResolvedValueOnce(firstAnswer);
+
+    // Act
+    await retry.callRTI(PAYLOAD, reload({ ...overrides, skipRetry }), vi.fn());
+
+    // Assert
+    expect(skipRetry).not.toHaveBeenCalled();
+  });
+
+  test.each([
     ['tries is 0', { tries: 0, waitMs: 350 }],
     ['there are no settings (the interstitial is off)', undefined],
   ])('gives the first answer, with no wait and no extra call, when %s', async (_, settings) => {

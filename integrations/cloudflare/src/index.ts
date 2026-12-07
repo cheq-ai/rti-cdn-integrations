@@ -195,6 +195,10 @@ async function handle(request: Request, originRequest: Request, context: Executi
     originRequest.headers.delete(ORIGINAL_REFERER_HEADER);
     await restoreOriginalReferer(originRequest);
 
+    // Whether the request is a reply to the challenge page. Asked only where it matters, at most once: the retry may ask
+    // first (see the RTI call), then the reply check below or the outer catch get the same answer.
+    let challengeReply: boolean | undefined;
+    const isChallengeReply = () => challengeReply ??= shouldAnswerChallengeReply(originRequest, context);
     try {
         // Filter out ignored paths. A valid challenge session does not skip RTI: it is checked only when RTI
         // asks for a CAPTCHA (below), so the request still gets a verdict and the x-cheq-rti-result header.
@@ -256,9 +260,13 @@ async function handle(request: Request, originRequest: Request, context: Executi
             console.log(`RTI Request payload: ${rtiHelperService.stringifyRedactedPayload(payload)}`);
         }
 
-        // A reload that came before RTI knows the tag's session asks RTI again (rtiSessionRetry).
+        // A reload that came before RTI knows the tag's session asks RTI again (rtiSessionRetry). When the CAPTCHA came after
+        // the interstitial, its reply and the page after the solve go back to the same page within the mark's 60 seconds, so
+        // they carry the mark too. Neither is asked again: config.challenge answers a reply whatever RTI says (below), and a
+        // visitor who passed the CAPTCHA is let through either way (passedChallenge).
         const rtiResponse = await rtiSessionRetry.callRTI(payload,
-            { mark, method, path: requestURL.pathname, pageLoad, startedAt: startRTI },
+            { mark, method, path: requestURL.pathname, pageLoad, startedAt: startRTI,
+              skipRetry: async () => isChallengeReply() || await passedChallenge(originRequest, context) },
             (e) => logInterstitialError(context, originRequest, e));
 
         if (config.debug) {
@@ -307,7 +315,7 @@ async function handle(request: Request, originRequest: Request, context: Executi
         // query string. Checked before the session waiver (two tabs, Back, refresh). Only for ALLOW, CAPTCHA or
         // INTERSTITIAL (isChallengeReplyAllowed: a CAPTCHA can come after the interstitial): any other strategy (blocks,
         // 404s, redirects) is enforced as usual.
-        if (rtiHelperService.isChallengeReplyAllowed(actionStrategy) && shouldAnswerChallengeReply(originRequest, context)) {
+        if (rtiHelperService.isChallengeReplyAllowed(actionStrategy) && isChallengeReply()) {
             if (config.debug) {
                 console.log("challenge reply, passing it to challenge");
             }
@@ -352,7 +360,7 @@ async function handle(request: Request, originRequest: Request, context: Executi
         // The request could not be evaluated (RTI error or timeout, a malformed RTI response, any other error before the
         // decision): a reply is still answered by config.challenge, or the origin would get the form fields. There is no
         // verdict, so it gets a stand-in response and no addRtiResultHeader.
-        if (shouldAnswerChallengeReply(originRequest, context)) {
+        if (isChallengeReply()) {
             return await answerChallengeReply(originRequest, context, rtiFailureResponse(originRequest, context));
         }
         return originRequest;
@@ -716,6 +724,22 @@ function logInterstitialError(context: ExecutionContext, originRequest: Request,
 // Whether the visitor already solved the challenge (a valid session). false when validateChallenge is not set.
 async function isValidChallenge(request: Request, isDebug: boolean | undefined): Promise<boolean> {
     return await config.validateChallenge?.(request, isDebug) ?? false;
+}
+
+// For the retry (rtiSessionRetry): true when the visitor already passed the CAPTCHA (validateChallenge) and the
+// interstitial's settings let such a visitor through whatever RTI says about the tag's session, so asking RTI again
+// cannot change what they get. validateChallenge is asked only then. An error is logged and counts as false: the retry
+// then runs as before.
+async function passedChallenge(originRequest: Request, context: ExecutionContext): Promise<boolean> {
+    if (!config.challenge || !interstitialService.forwardsSessionHolders()) {
+        return false;
+    }
+    try {
+        return await isValidChallenge(originRequest, config.debug);
+    } catch (e) {
+        logInterstitialError(context, originRequest, e);
+        return false;
+    }
 }
 
 // Cloudflare's id of the request (the cf-ray header), for tracking and debugging.

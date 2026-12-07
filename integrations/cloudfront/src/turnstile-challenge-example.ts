@@ -892,6 +892,8 @@ function challengePassed(settings: ResolvedTurnstileSettings, request: CloudFron
         // cookie on top-level GET navigations but still withholds it from cross-site
         // subrequests (iframes, images, fetch) and cross-site POSTs. Do not change to Strict.
         "set-cookie": [{ key: 'Set-Cookie', value: `_cq_se=${sessionToken}|${response.ids.rayId}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${ttl}` }],
+        // Not kept by a cache: at origin-request, CloudFront caches what this function answers like an origin's answer.
+        ...responseHeaders.noStore(),
     };
     // Where the visitor came from before the CAPTCHA, for one of two readers (only one cookie is set):
     // "header": _cq_rf, signed and HttpOnly, for the Lambda: on the landing request it becomes x-cheq-original-referer.

@@ -202,6 +202,16 @@ export class InterstitialService {
   }
 
   /**
+   * True when a visitor with a valid CAPTCHA session is let through whatever RTI says about the tag's session:
+   * onSessionNotFound and onSecondVerdict are each ALLOW, or CHALLENGE, which the session waives. Then asking RTI again
+   * on a reload (rtiSessionRetry) cannot change what such a visitor gets. False while the interstitial is off.
+   */
+  forwardsSessionHolders(): boolean {
+    const forwards = (action: Action) => action === Action.ALLOW || action === Action.CHALLENGE;
+    return this.settings !== undefined && forwards(this.settings.onSessionNotFound) && forwards(this.settings.onSecondVerdict);
+  }
+
+  /**
    * The interstitial page for this request, as a plain answer: the status of the settings, three headers and the HTML.
    * It makes the mark (`_cq_it`) that the page's script writes right before the reload:
    * `<setup id>|<expiresAt>.<signature>|<ray id>|<page tag>|<Referer>`, the ray id and the Referer URL-encoded.

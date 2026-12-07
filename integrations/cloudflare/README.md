@@ -22,6 +22,19 @@ Built with [Cloudflare Wrangler](https://developers.cloudflare.com/workers/wrang
 - Modify the [configuration](https://github.com/cheq-ai/rti-cdn-integrations/blob/main/integrations/cloudflare/src/config.ts)
 at `src/config.ts` to set your `apiKey`, `tagHash` and the other settings of the integration.
 
+### Install
+
+```bash
+cd integrations/core
+npm i
+cd ../cloudflare
+npm i
+```
+
+Install `integrations/core` first: the tests of `integrations/cloudflare` use packages that only `npm i` in
+`integrations/core` installs. Without them, `npm run test` fails with `Cannot find module 'vitest'`, and so does
+`npm run deploy`, which runs the tests first. The commands below run in `integrations/cloudflare`.
+
 ### Login to Cloudflare (one-time)
 ```bash
 npx wrangler login
@@ -1110,6 +1123,10 @@ decides on the last answer it got:
 1. The request would get the interstitial's decision: a `GET` page load that RTI wants challenged.
 2. It has a valid mark for this page (the reload of the page).
 3. RTI found no tag session (`sessionFound` is not `true`).
+4. It is not a reply to the challenge page (`isChallengeResponse`): `challenge` answers a reply whatever RTI says.
+5. The visitor has no valid CAPTCHA session (`validateChallenge`), or `onSessionNotFound` or `onSecondVerdict` is
+   `Action.BLOCK` or `Action.REDIRECT`. Otherwise both let the visitor through, and asking again changes nothing: this
+   covers the page after a solved CAPTCHA.
 
 What to know:
 
